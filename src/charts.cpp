@@ -233,7 +233,7 @@ PortrayalSettings settingsFor(const NativePortrayalOptions& options, const fs::p
 
 class ChartCompiler {
 public:
-    ChartCompiler(const ChartSources& sources, std::stop_token stop) : sources_(sources) {
+    ChartCompiler(const ChartSources& sources, std::stop_token stop) : portrayal_(sources.portrayal) {
         checkStop(stop);
         const auto cache = sources.cacheDirectory / "meshes" / CHART_CACHE_VERSION;
         try {
@@ -265,7 +265,7 @@ public:
         checkStop(stop);
         std::cerr << "Preprocessing " << path.filename().string() << '\n';
         if (catalogue_) {
-            auto result = catalogue_->compile(path, settingsFor(sources_.portrayal, path), stop);
+            auto result = catalogue_->compile(path, settingsFor(portrayal_, path), stop);
             result.atlas = catalogue_->atlas();
             return result;
         }
@@ -273,19 +273,22 @@ public:
     }
 
 private:
-    const ChartSources& sources_;
+    NativePortrayalOptions portrayal_;
     std::optional<CatalogueCompiler> catalogue_;
     fs::path meshes_;
 };
 
-Chart loadNoaa(const ChartSources& sources, ChartCompiler& compiler, const std::string& cell,
-               std::stop_token stop) {
+std::optional<Chart> loadNoaa(const ChartSources& sources, ChartCompiler& compiler, const std::string& cell,
+                              std::stop_token stop, bool warmOnly = false) {
     const auto& meshes = compiler.meshes();
     const auto downloads = sources.cacheDirectory / "noaa";
     fs::create_directories(downloads);
     const auto saved = downloads / (cell + ".zip");
     // Refresh and profile-specific preparation share the same downloaded ZIP.
     const CacheLock lock(saved.string() + ".lock", stop);
+    if (warmOnly && !fs::is_regular_file(saved)) {
+        throw std::runtime_error("No cached NOAA cell to prepare for " + cell);
+    }
     if (sources.offline && !fs::is_regular_file(saved)) {
         if (compiler.basicPortrayal()) {
             const auto previous = sources.cacheDirectory / "meshes" / "s57-portrayal-3" /
@@ -297,10 +300,11 @@ Chart loadNoaa(const ChartSources& sources, ChartCompiler& compiler, const std::
         throw std::runtime_error("No downloaded NOAA cell available offline for " + cell);
     }
 
-    auto prepare = [&](const fs::path& zip) {
+    auto prepare = [&](const fs::path& zip) -> std::optional<Chart> {
         const auto key = fingerprint({zip}, stop);
         const auto mesh = meshes / ("noaa-" + cell + '-' + key + ".mesh");
         if (!sources.refresh) {
+            if (warmOnly && fs::is_regular_file(mesh)) return std::nullopt;
             if (auto cached = compiler.read(mesh)) {
                 return std::move(*cached);
             }
@@ -318,6 +322,10 @@ Chart loadNoaa(const ChartSources& sources, ChartCompiler& compiler, const std::
         return result;
     };
     auto downloadAndPrepare = [&] {
+        if (!fs::is_regular_file(saved)) {
+            // Keep a validated first download even if a new view cancels meshing.
+            return prepare(downloadNoaaCell(cell, downloads, false, stop));
+        }
         const TemporaryDirectory temporary(downloads);
         const auto zip = downloadNoaaCell(cell, temporary.path(), true, stop);
         auto result = prepare(zip);
@@ -329,7 +337,7 @@ Chart loadNoaa(const ChartSources& sources, ChartCompiler& compiler, const std::
         try {
             return prepare(saved);
         } catch (const std::exception&) {
-            if (sources.offline || stop.stop_requested()) {
+            if (warmOnly || sources.offline || stop.stop_requested()) {
                 throw;
             }
         }
@@ -450,6 +458,35 @@ fs::path defaultCacheDirectory() {
 
 void streamCharts(const ChartSources& sources, const std::function<void(Chart)>& onChart,
                   const std::function<void(LoadProgress)>& onProgress, std::stop_token stop) {
+    ChartLoader loader;
+    loader.stream(sources, onChart, onProgress, stop);
+}
+
+struct ChartLoader::Impl {
+    std::optional<ChartCompiler> compiler;
+};
+
+ChartLoader::ChartLoader() : impl_(std::make_unique<Impl>()) {}
+ChartLoader::~ChartLoader() = default;
+
+void prefetchNoaaCell(const fs::path& cacheDirectory, const std::string& cell, std::stop_token stop) {
+    const auto downloads = cacheDirectory / "noaa";
+    fs::create_directories(downloads);
+    const CacheLock lock((downloads / (cell + ".zip")).string() + ".lock", stop);
+    downloadNoaaCell(cell, downloads, false, stop);
+}
+
+bool ChartLoader::warmNoaa(const ChartSources& sources, const std::string& cell, std::stop_token stop) {
+    if (stop.stop_requested() || !fs::is_regular_file(sources.cacheDirectory / "noaa" / (cell + ".zip"))) {
+        return false;
+    }
+    if (!impl_->compiler) impl_->compiler.emplace(sources, stop);
+    loadNoaa(sources, *impl_->compiler, cell, stop, true);
+    return !stop.stop_requested();
+}
+
+void ChartLoader::stream(const ChartSources& sources, const std::function<void(Chart)>& onChart,
+                         const std::function<void(LoadProgress)>& onProgress, std::stop_token stop) {
     if (stop.stop_requested()) {
         return;
     }
@@ -490,8 +527,10 @@ void streamCharts(const ChartSources& sources, const std::function<void(Chart)>&
     if (sources.area) {
         progress(0, 0, "Finding NOAA cells for this area");
         attempt([&] {
-            auto matches = noaaCellsForArea(*sources.area, sources.cacheDirectory, sources.refresh,
-                                            sources.offline, stop);
+            auto matches = sources.areaUsageBand
+                ? noaaCellsForViewport({*sources.area, *sources.areaUsageBand}, sources.cacheDirectory,
+                                       sources.refresh, sources.offline, stop)
+                : noaaCellsForArea(*sources.area, sources.cacheDirectory, sources.refresh, sources.offline, stop);
             if (matches.empty() && !stop.stop_requested()) {
                 throw std::runtime_error("No NOAA ENC cells overlap the requested area");
             }
@@ -506,8 +545,8 @@ void streamCharts(const ChartSources& sources, const std::function<void(Chart)>&
         attempt([&] { discoverLocal(input, local, stop); });
     }
     const std::size_t total = cells.size() + local.size();
-    std::optional<ChartCompiler> compiler;
-    if (total != 0 && !stop.stop_requested()) {
+    auto& compiler = impl_->compiler;
+    if (total != 0 && !compiler && !stop.stop_requested()) {
         progress(0, total, "Preparing portrayal catalogue");
         compiler.emplace(sources, stop);
     }

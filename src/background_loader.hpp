@@ -2,6 +2,8 @@
 
 #include "charts.hpp"
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -11,6 +13,7 @@ namespace chart {
 
 struct LoadUpdate {
     std::vector<Chart> charts;
+    std::vector<std::string> retiredCells;
     std::optional<LoadProgress> progress;
     std::string error;
     bool finished{};
@@ -20,16 +23,29 @@ struct LoadUpdate {
 // SDL_PushEvent, and joins before the window and SDL are torn down.
 class BackgroundLoader {
 public:
-    explicit BackgroundLoader(ChartSources sources);
+    BackgroundLoader(ChartSources sources, bool followViewport);
     ~BackgroundLoader() = default;
 
+    void requestViewport(NoaaViewport viewport);
     std::optional<LoadUpdate> take();
 private:
+    struct ViewRequest {
+        NoaaViewport viewport;
+        std::chrono::steady_clock::time_point due;
+
+        bool operator==(const ViewRequest&) const = default;
+    };
+
     void wake();
-    void load(const ChartSources& sources, std::stop_token stop);
+    void load(ChartSources sources, std::stop_token stop);
 
     const std::uint32_t wakeEvent_;
+    const bool followViewport_;
     std::mutex mutex_;
+    std::condition_variable_any changed_;
+    std::optional<ViewRequest> viewport_;
+    bool viewportPending_{};
+    std::stop_source viewportStop_;
     std::optional<LoadUpdate> updates_;
     std::jthread worker_;
 };

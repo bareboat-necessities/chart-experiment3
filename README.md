@@ -41,7 +41,7 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 | Mouse wheel | Zoom around the pointer |
 | Arrow keys | Pan |
 | `+` / `-` | Zoom around the center of the view |
-| `Home` | Fit the loaded charts in the window |
+| `Home` | Return to the initial charts or area |
 | `F11` | Toggle fullscreen |
 | `Esc` | Exit |
 
@@ -76,6 +76,8 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 ```
 
 `--area` takes west, south, east and north in decimal degrees. The viewer looks up overlapping cell coverage in the NOAA product catalog and starts fitted to that box. Charts appear as they finish preparing, and you can pan or zoom during loading. The catalog and finished cells remain cached if you close the window during preparation. Add `--prepare-only` to cache an area without a desktop, or `--refresh` to fetch a fresh catalog and chart updates.
+
+While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Moving to a new view reprioritizes the queues. Downloaded ZIPs and prepared meshes remain on disk for later visits. `--offline` uses the cached catalog and ENC cells. Local-only imports and batch snapshots use the supplied inputs.
 
 ## Chart portrayal
 

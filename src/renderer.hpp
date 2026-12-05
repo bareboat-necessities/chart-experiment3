@@ -17,9 +17,10 @@ public:
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
-    // The window and registered charts outlive the renderer. Register immutable
-    // charts on the render thread so resident GPU geometry can be reused.
+    // The window outlives the renderer. Register immutable charts on the render
+    // thread and unregister them before modifying or destroying them.
     void addChart(const Chart& chart);
+    void removeChart(const Chart& chart);
     // Copy the north-up RGBA image and present it over the native charts.
     void setRaster(const Raster& raster);
     void clearRaster();

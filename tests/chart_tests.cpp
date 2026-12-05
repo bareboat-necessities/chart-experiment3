@@ -85,6 +85,50 @@ void testNoaaArea(const fs::path& root) {
         "Area selection missed dateline coverage, duplicate removal, or chart ordering");
 }
 
+void testNoaaPrefetch(const fs::path& root) {
+    const auto downloads = root / "noaa";
+    fs::create_directories(downloads);
+    {
+        std::ofstream catalog(downloads / "catalog-v1.txt");
+        catalog << "NOAA-ENC-COVERAGE-1 14\n"
+                << "US1OVERV -180 -85 180 85\n"
+                << "US5VISIB -70.1 41.9 -69.9 42.1\n"
+                << "US5NEARV -71 42.06 -70.05 42.14\n"
+                << "US5CENVA -70.02 42.089 -69.98 42.1\n"
+                << "US6LOCAL -70.01 42.03 -69.99 42.04\n"
+                << "US5BROAD -72 42.3 -50 42.6\n"
+                << "US5NEARA -70.02 42.4 -69.98 42.5\n"
+                << "US5NEARB -70.02 42.4 -69.98 42.5\n"
+                << "US5NEARA -70.02 43.4 -69.98 43.5\n"
+                << "US5EDGEA -70.02 45.3 -69.98 45.4\n"
+                << "US5FARAA -70.02 45.36 -69.98 45.5\n"
+                << "US5WRAPD -173 80.05 -172 80.1\n"
+                << "US5WRAPE 175 81 176 81.1\n"
+                << "US5WRAPF -152 80.2 -151 80.5\n";
+    }
+    const chart::NoaaViewport harbor{{-70.1, 41.9, -69.9, 42.1}, 5};
+    const auto selected = chart::noaaCellsForViewportAndNearby(harbor, root, false, false);
+    expect(selected.visible == std::vector<std::string>{"US1OVERV", "US5VISIB", "US5NEARV", "US5CENVA"},
+        "Visible cells were not selected by usage band and nearest coverage");
+    expect(selected.nearby == std::vector<std::string>{"US6LOCAL", "US5BROAD", "US5NEARA", "US5NEARB", "US5EDGEA"},
+        "Nearby cells missed the 200 NM radius, nearest coverage order, or duplicate removal");
+
+    const auto center = chart::mercator(179.9, 80.0);
+    const auto world = chart::noaaViewport({center, chart::worldWidth / 1000}, {1000, 600});
+    expect(world.area.west == -180.0 && world.area.east == 180.0, "Expected a whole-world viewport");
+    const auto wrapped = chart::noaaCellsForViewportAndNearby(world, root, false, false);
+    expect(wrapped.nearby == std::vector<std::string>{"US5WRAPE", "US5WRAPD"},
+        "Nearby cells missed the actual viewport center or high-latitude antimeridian coverage");
+
+    for (const auto* cell : {"US1OVERV", "US5VISIB", "US5BROAD", "US5EDGEA"}) {
+        std::ofstream archive(downloads / (std::string(cell) + ".zip"));
+    }
+    const auto offline = chart::noaaCellsForViewportAndNearby(harbor, root, false, true);
+    expect(offline.visible == std::vector<std::string>{"US1OVERV", "US5VISIB"} &&
+            offline.nearby == std::vector<std::string>{"US5BROAD", "US5EDGEA"},
+        "Offline selection included cells without cached ZIPs");
+}
+
 void testCache(const fs::path& path) {
     const std::array<chart::Vertex, 6> vertices{{
         {0, 0, 0, 0, chart::color(70, 20, 200)},
@@ -172,6 +216,7 @@ int main() {
         testNavigation();
         testCache(fs::path(temp) / "cache.mesh");
         testNoaaArea(fs::path(temp));
+        testNoaaPrefetch(fs::path(temp) / "prefetch");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;
