@@ -110,9 +110,21 @@ Use `xvfb-run -a` on a machine without a desktop. The [NOAA US1 overview renders
 
 ## Compare native and NOAA portrayal
 
-The [native portrayal comparison workflow](.github/workflows/native-portrayal-comparison.yml) renders Boston Outer Harbor, New York Harbor and the Golden Gate from NOAA S-57 cells with Vulkan. It downloads independent images from NOAA's S-52 map service using the same projected extents and dimensions. The artifact includes the two images, each side-by-side comparison, source metadata, and additional native Vulkan renders of IHO Chart 1 fixtures.
+The [native portrayal comparison workflow](https://github.com/bareboat-necessities/chart-experiment3/actions/workflows/native-portrayal-comparison.yml) rerenders the three views after each push to `main` and refreshes the images here after the render checks pass. Each comparison frames the same area at the same resolution, with Experiment 3's Vulkan render on the left and NOAA's S-52 ENC Viewer image on the right. The [source manifest](https://github.com/bareboat-necessities/chart-experiment3/blob/chart-comparisons/manifest.json) records the view extents, data sources, and code revision. Workflow artifacts also include both original images and IHO Chart 1 snapshots.
 
-The two renderers use different portrayal catalogues. Compare the coverage, features and labels at the common viewport. Colour values, symbol artwork, label placement and feature visibility can differ.
+Colour values, symbol artwork, label placement and feature visibility can differ between the two portrayal catalogues.
+
+### Boston Outer Harbor
+
+![Boston Outer Harbor, Experiment 3 Vulkan and NOAA ENC Viewer](https://raw.githubusercontent.com/bareboat-necessities/chart-experiment3/chart-comparisons/noaa/boston-outer-harbor-comparison.png)
+
+### New York Harbor
+
+![New York Harbor, Experiment 3 Vulkan and NOAA ENC Viewer](https://raw.githubusercontent.com/bareboat-necessities/chart-experiment3/chart-comparisons/noaa/new-york-harbor-comparison.png)
+
+### Golden Gate
+
+![Golden Gate, Experiment 3 Vulkan and NOAA ENC Viewer](https://raw.githubusercontent.com/bareboat-necessities/chart-experiment3/chart-comparisons/noaa/golden-gate-comparison.png)
 
 ## How it works
 

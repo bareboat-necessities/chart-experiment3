@@ -4,17 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - .github/workflows/native-portrayal-comparison.yml
-      - CMakeLists.txt
-      - cmake/**
-      - shaders/**
-      - src/**
-      - tools/compare_native_portrayal.py
   pull_request:
     paths:
       - .github/workflows/native-portrayal-comparison.yml
       - CMakeLists.txt
+      - README.md
       - cmake/**
       - shaders/**
       - src/**
@@ -22,6 +16,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: native-enc-comparison-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   compare:
@@ -84,3 +82,47 @@ jobs:
           printf '%s\n\n' '### Native ENC comparison' >> "$GITHUB_STEP_SUMMARY"
           printf '[Three matched NOAA comparisons, four IHO Chart 1 snapshots, and source manifest](%s)\n' \
             "$REVIEW_URL" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Refresh README comparisons
+    if: github.ref == 'refs/heads/main' && github.repository == 'bareboat-necessities/chart-experiment3'
+    needs: compare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: native-enc-comparisons
+          path: enc-comparison
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: chart-comparisons
+          path: previews
+
+      - name: Publish images and source manifest
+        shell: bash
+        run: |
+          for area in boston-outer-harbor new-york-harbor golden-gate; do
+            image="noaa/${area}-comparison.png"
+            install -D -m 0644 "enc-comparison/$image" "previews/$image"
+            git -C previews add -- "$image"
+          done
+          install -m 0644 enc-comparison/manifest.json previews/manifest.json
+          git -C previews add -- manifest.json
+          if git -C previews diff --cached --quiet; then
+            exit 0
+          fi
+
+          git -C previews -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Refresh NOAA chart comparisons for $GITHUB_SHA"
+
+          latest=$(git -C previews ls-remote --exit-code origin refs/heads/main)
+          if [[ "${latest%%[[:space:]]*}" != "$GITHUB_SHA" ]]; then
+            printf '%s\n' 'A newer main commit is queued for comparison. Skipping this publication.'
+            exit 0
+          fi
+          git -C previews push origin HEAD:refs/heads/chart-comparisons
