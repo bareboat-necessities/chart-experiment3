@@ -25,6 +25,7 @@ struct Options {
     int frames{};
     bool prepareOnly{};
     bool help{};
+    bool explicitSize{};
 };
 
 constexpr std::string_view usage =
@@ -87,6 +88,7 @@ Options parse(int argc, char** argv) {
             }
             options.width = integer(value.substr(0, separator), argument, 160, 16384);
             options.height = integer(value.substr(separator + 1), argument, 160, 16384);
+            options.explicitSize = true;
         } else {
             throw std::invalid_argument("Unknown option " + std::string(argument));
         }
@@ -324,9 +326,16 @@ private:
 
 void show(const Options& options, const std::vector<chart::Chart>& charts) {
     const Sdl sdl;
+    int width = options.width;
+    int height = options.height;
+    SDL_Rect usable{};
+    if (!options.explicitSize && SDL_GetDisplayUsableBounds(0, &usable) == 0) {
+        width = std::min(width, std::max(160, usable.w - 32));
+        height = std::min(height, std::max(160, usable.h - 48));
+    }
     using Window = std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)>;
     Window window(SDL_CreateWindow("NOAA ENC Chartplotter", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                      options.width, options.height, SDL_WINDOW_VULKAN | SDL_WINDOW_ALLOW_HIGHDPI |
+                      width, height, SDL_WINDOW_VULKAN | SDL_WINDOW_ALLOW_HIGHDPI |
                       SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
     if (!window) {
         throw std::runtime_error(SDL_GetError());

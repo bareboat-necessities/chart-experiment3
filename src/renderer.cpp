@@ -769,6 +769,7 @@ void Renderer::Impl::prepareGeometry() {
             draw.geometry = existing == resident_.end() ? uploadTile(*draw.tile) : existing->second;
         }
     }
+    releaseUnusedPages();
 }
 
 ResidentTile Renderer::Impl::uploadTile(const Tile& tile) {
