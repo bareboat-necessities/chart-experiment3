@@ -35,7 +35,7 @@ jobs:
           test "$(dpkg --print-architecture)" = '${{ matrix.architecture }}'
           apt-get -o Acquire::Retries=3 update
           apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            build-essential ca-certificates cmake fonts-dejavu-core git glslang-tools ninja-build pkg-config \
+            build-essential ca-certificates cmake file fonts-dejavu-core git glslang-tools ninja-build pkg-config \
             libarchive-dev libcairo2-dev libcurl4-openssl-dev libgdal-dev libgeos-dev liblua5.4-dev libpng-dev librsvg2-dev \
             libsdl2-dev libssl-dev libvulkan-dev libxml2-dev \
             mesa-vulkan-drivers spirv-tools vulkan-validationlayers xauth xvfb zlib1g-dev
@@ -61,7 +61,8 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
           DEB_ARCH: ${{ matrix.architecture }}
         run: |
-          timestamp=$(date -u -d "$(git show -s --format=%cI "$GITHUB_SHA")" +%Y%m%d%H%M)
+          commit_date=$(git -c safe.directory="$GITHUB_WORKSPACE" show -s --format=%cI "$GITHUB_SHA")
+          timestamp=$(date -u -d "$commit_date" +%Y%m%d%H%M)
           cpack --config build/CPackConfig.cmake -G DEB -B dist \
             -D "CPACK_DEBIAN_PACKAGE_RELEASE=1+trixie.${GITHUB_RUN_NUMBER}.${timestamp}"
           shopt -s nullglob
@@ -70,6 +71,7 @@ jobs:
           package=${packages[0]}
           test "$(dpkg-deb --field "$package" Package)" = chart-experiment3
           test "$(dpkg-deb --field "$package" Architecture)" = "$DEB_ARCH"
+          grep -Fq 'libvulkan1' <<< "$(dpkg-deb --field "$package" Depends)"
           dpkg-deb --info "$package"
           apt-get -o Acquire::Retries=3 install -y --no-install-recommends "$PWD/$package"
           test -x /usr/bin/chartplotter
