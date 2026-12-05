@@ -104,19 +104,26 @@ jobs:
           # Exercise area selection with the Boston cell already cached above.
           printf '%s\n' 'NOAA-ENC-COVERAGE-1 1' 'US5BOSCD -71.10 42.30 -70.90 42.45' \
             > "$cache/noaa/catalog-v1.txt"
+          view=(--area=-71.06,42.34,-71.03,42.37 --size 640x400 --cache-dir "$cache" --frames 4)
           timeout 60s xvfb-run -a -s '-screen 0 1280x800x24' "$plotter" \
-            --offline --portrayal native --area=-71.06,42.34,-71.03,42.37 --cache-dir "$cache" \
-            --frames 4 --snapshot "$work_dir/native.png" 2>&1 | tee "$work_dir/vulkan.log"
+            "${view[@]}" --snapshot "$work_dir/native.png" 2>&1 | tee "$work_dir/vulkan.log"
           grep -Fq 'Ready with 1 ENC cell(s)' "$work_dir/vulkan.log"
           grep -Fq 'Presented 4 frame(s)' "$work_dir/vulkan.log"
           test "$(od -An -N8 -tx1 "$work_dir/native.png" | tr -d '[:space:]')" = 89504e470d0a1a0a
-          official=(--portrayal noaa --area=-71.06,42.34,-71.03,42.37 --size 640x400 --cache-dir "$cache" --frames 4)
-          timeout 60s xvfb-run -a "$plotter" "${official[@]}" 2>&1 | tee "$work_dir/noaa.log"
+          if [[ -e "$cache/noaa-raster-v1" ]]; then
+            printf '%s\n' 'Default rendering requested NOAA images.' >&2
+            exit 1
+          fi
+
+          timeout 60s xvfb-run -a "$plotter" --portrayal noaa "${view[@]}" 2>&1 | tee "$work_dir/noaa.log"
           grep -Fq 'Using official NOAA ENC Viewer portrayal' "$work_dir/noaa.log"
-          timeout 60s xvfb-run -a "$plotter" --offline "${official[@]}" 2>&1 | tee "$work_dir/noaa-offline.log"
+          timeout 60s xvfb-run -a "$plotter" --offline --portrayal noaa "${view[@]}" 2>&1 | tee "$work_dir/noaa-offline.log"
           grep -Fq 'Using official NOAA ENC Viewer portrayal' "$work_dir/noaa-offline.log"
           grep -Fq 'Presented 4 frame(s)' "$work_dir/noaa-offline.log"
-          if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$work_dir/"*vulkan.log "$work_dir/"*noaa*.log; then
+          timeout 60s xvfb-run -a "$plotter" --offline "${view[@]}" \
+            --snapshot "$work_dir/native-offline.png" 2>&1 | tee "$work_dir/vulkan-offline.log"
+          cmp "$work_dir/native.png" "$work_dir/native-offline.png"
+          if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$work_dir/"*.log; then
             exit 1
           fi
 
