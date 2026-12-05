@@ -54,9 +54,6 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 # Reopen the same prepared area with no internet connection.
 ./build/chartplotter --area=-74.04,40.68,-73.99,40.71 --offline
 
-# Inspect the local ENC vector rendering.
-./build/chartplotter --area=-74.04,40.68,-73.99,40.71 --portrayal native
-
 # Download and open a Boston Harbor cell.
 ./build/chartplotter --cell US5BOSCD
 
@@ -82,7 +79,9 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 
 ## Chart portrayal
 
-For NOAA areas and cells, the viewer requests the [NOAA ENC Viewer's official S-52 portrayal](https://nauticalcharts.noaa.gov/data/gis-data-and-services.html#enc-display-services) for the visible extent. Requests run in the background after pan or zoom settles. Vulkan displays the downloaded image over the local chart at its geographic bounds. The cache retains each completed view by extent and pixel dimensions. With `--offline`, a cached view can be reopened at the same window size and zoom. The viewer draws local ENC vectors wherever it lacks a current official view. Local S-57 imports default to vector rendering. Pass `--portrayal noaa` to enable the NOAA display for a local import, or `--portrayal native` to use only the vector renderer.
+By default, the chartplotter downloads NOAA ENC cells, prepares their vector geometry locally, and draws it with Vulkan. Local S-57 imports use the same renderer. `--offline` opens downloaded cells and prepared charts from the cache.
+
+Pass `--portrayal noaa` to opt into rendered images from the [NOAA ENC Viewer](https://nauticalcharts.noaa.gov/data/gis-data-and-services.html#enc-display-services). The chartplotter requests these images after pan or zoom settles, overlays them on the vector chart, and caches them by extent and pixel dimensions. With `--offline --portrayal noaa`, a cached image can be reopened at the same window size and zoom.
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 

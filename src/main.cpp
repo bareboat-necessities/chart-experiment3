@@ -31,11 +31,11 @@ namespace {
 using chart::Navigation;
 using chart::Point;
 
-enum class Portrayal { automatic, noaa, native };
+enum class Portrayal { noaa, native };
 
 struct Options {
     chart::ChartSources sources;
-    Portrayal portrayal{Portrayal::automatic};
+    std::optional<Portrayal> portrayal;
     std::optional<chart::NoaaArea> view;
     std::filesystem::path snapshot;
     int width{1280};
@@ -59,8 +59,9 @@ constexpr std::string_view usage =
     "--view frames longitude/latitude bounds without adding a margin or selecting cells.\n"
     "Charts are downloaded and prepared in the background, then shown as they become ready.\n"
     "Repeat --cell to select multiple NOAA cells. --refresh downloads their latest ZIPs.\n"
-    "NOAA inputs use the official ENC Viewer portrayal when available.\n"
-    "--portrayal native draws directly from the prepared vector meshes.\n"
+    "Vulkan draws prepared ENC vectors by default.\n"
+    "--portrayal noaa enables downloads of rendered NOAA ENC Viewer images.\n"
+    "--portrayal native requires the IHO catalogue for vector portrayal.\n"
     "--catalogue uses a local copy of the pinned IHO portrayal ZIP.\n"
     "--offline uses downloaded charts and local inputs without network access.\n"
     "--prepare-only builds the cache without opening a window.\n"
@@ -576,8 +577,7 @@ void show(const Options& options) {
     std::cout << "Vulkan device " << renderer.deviceName() << std::endl;
     chart::BackgroundLoader loader(options.sources);
     std::optional<chart::NoaaViewLoader> noaa;
-    if (options.portrayal == Portrayal::noaa ||
-        (options.portrayal == Portrayal::automatic && options.sources.localInputs.empty())) {
+    if (options.portrayal == Portrayal::noaa) {
         const auto event = SDL_RegisterEvents(1);
         if (event == static_cast<Uint32>(-1)) {
             throw std::runtime_error("Could not register NOAA portrayal events");
