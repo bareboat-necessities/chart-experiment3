@@ -75,7 +75,7 @@ For NOAA areas and cells, the viewer requests the [NOAA ENC Viewer's official S-
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 
-The native renderer builds the [Experiment 2 portrayal engine at revision `44f01f5`](https://github.com/bareboat-necessities/chart-experiment2/commit/44f01f5552b4ec7fd7ea12f00d711e21e00a0eeb). The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
+The native renderer builds the [Experiment 2 portrayal engine at revision `d23f689`](https://github.com/bareboat-necessities/chart-experiment2/commit/d23f6895197fabb155f7bab70c0d3fcabf0eaf11). The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
 
 | Setting | Effect |
 | --- | --- |
@@ -112,7 +112,7 @@ Use `xvfb-run -a` on a machine without a desktop. The [NOAA US1 overview renders
 
 The [native portrayal comparison workflow](https://github.com/bareboat-necessities/chart-experiment3/actions/workflows/native-portrayal-comparison.yml) rerenders the three views after each push to `main` and refreshes the images here after the render checks pass. Each comparison frames the same area at the same resolution, with Experiment 3's Vulkan render on the left and NOAA's S-52 ENC Viewer image on the right. The [source manifest](https://github.com/bareboat-necessities/chart-experiment3/blob/chart-comparisons/manifest.json) records the view extents, data sources, and code revision. Workflow artifacts also include both original images and IHO Chart 1 snapshots.
 
-Colour values, light-circle dimensions, symbol artwork and label placement can differ between the two portrayal catalogues.
+The shared portrayal engine places encoded channel, anchorage, lighthouse, island and bridge names. It tries nearby positions when names collide with navigation marks or soundings and respects the source `SCAMIN` limits. Long fairways can repeat their names along the channel. Colour values, light-circle dimensions, symbol artwork and label placement can differ between the two portrayal catalogues. A neighboring ENC cell can still obscure part of a label that crosses the cell boundary.
 
 ### Boston Outer Harbor
 
