@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <stop_token>
 
@@ -18,6 +19,7 @@ struct ChartSources {
     bool refresh{};
     bool offline{};
     std::optional<NoaaArea> area;
+    std::optional<unsigned> areaUsageBand;
     NativePortrayalOptions portrayal;
     std::filesystem::path catalogue;
     bool allowBasicPortrayal{true};
@@ -30,6 +32,23 @@ struct LoadProgress {
 };
 
 std::filesystem::path defaultCacheDirectory();
+
+// Keep the compiler and atlas for successive loads with the same cache and portrayal settings.
+class ChartLoader {
+public:
+    ChartLoader();
+    ~ChartLoader();
+
+    void stream(const ChartSources& sources, const std::function<void(Chart)>& onChart,
+                const std::function<void(LoadProgress)>& onProgress, std::stop_token stop);
+    bool warmNoaa(const ChartSources& sources, const std::string& cell, std::stop_token stop);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+void prefetchNoaaCell(const std::filesystem::path& cacheDirectory, const std::string& cell, std::stop_token stop);
 
 // Callbacks run on the calling thread. Successfully prepared cells are offered
 // before any later error is reported. A stop request ends the stream quietly.

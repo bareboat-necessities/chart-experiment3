@@ -228,6 +228,7 @@ struct Page {
 struct ResidentTile {
     Page* page{};
     std::uint32_t firstVertex{};
+    std::uint32_t pageIndex{};
 };
 
 struct VisibleTile {
@@ -289,6 +290,7 @@ public:
 
     void initialize();
     void addChart(const Chart& chart);
+    void removeChart(const Chart& chart);
     void setRaster(const Raster& raster);
     void clearRaster();
     void requestSnapshot() {
@@ -442,6 +444,31 @@ void Renderer::Impl::addChart(const Chart& chart) {
         return left.chart->compilationScale > right.chart->compilationScale;
     };
     charts_.insert(std::ranges::upper_bound(charts_, ordered, byScale), std::move(ordered));
+}
+
+void Renderer::Impl::removeChart(const Chart& chart) {
+    if (std::erase_if(charts_, [&](const OrderedChart& entry) { return entry.chart == &chart; }) == 0) {
+        return;
+    }
+
+    // The last draw has already copied any upload spans into a staging buffer.
+    // Keep GPU pages alive until their submission serial completes.
+    visible_.clear();
+    uploads_.clear();
+    uploadBytes_ = 0;
+    for (const auto& tile : chart.tiles) {
+        const auto entry = resident_.find(&tile);
+        if (entry == resident_.end()) {
+            continue;
+        }
+        const auto index = entry->second.pageIndex;
+        auto& pageTiles = entry->second.page->tiles;
+        const auto* last = pageTiles.back();
+        pageTiles[index] = last;
+        resident_.at(last).pageIndex = index;
+        pageTiles.pop_back();
+        resident_.erase(entry);
+    }
 }
 
 void Renderer::Impl::createInstance() {
@@ -1157,7 +1184,8 @@ ResidentTile Renderer::Impl::uploadTile(const Tile& tile) {
         uploads_.push_back({page, tile.vertices, {uploadBytes_, page->used, size}});
         uploadBytes_ += size;
     }
-    const ResidentTile geometry{page, static_cast<std::uint32_t>(page->used / sizeof(Vertex))};
+    const ResidentTile geometry{page, static_cast<std::uint32_t>(page->used / sizeof(Vertex)),
+                                static_cast<std::uint32_t>(page->tiles.size())};
     page->used += size;
     page->lastUse = serial_;
     page->tiles.push_back(&tile);
@@ -1167,6 +1195,13 @@ ResidentTile Renderer::Impl::uploadTile(const Tile& tile) {
 
 void Renderer::Impl::releaseUnusedPages() {
     // Graphics fence signal operations also cover earlier submissions to that queue.
+    std::erase_if(pages_, [this](const auto& page) {
+        if (page->tiles.empty() && page->lastUse <= completedSerial_) {
+            cachedBytes_ -= page->geometry.capacity;
+            return true;
+        }
+        return false;
+    });
     // The current viewport can exceed the budget, in which case visible pages are kept.
     while (cachedBytes_ > cacheBudget) {
         const auto oldest = std::ranges::min_element(pages_, {}, [](const auto& page) { return page->lastUse; });
@@ -1517,6 +1552,8 @@ Renderer::Renderer(SDL_Window* window) : impl_(std::make_unique<Impl>(window)) {
 Renderer::~Renderer() = default;
 
 void Renderer::addChart(const Chart& chart) { impl_->addChart(chart); }
+
+void Renderer::removeChart(const Chart& chart) { impl_->removeChart(chart); }
 
 void Renderer::setRaster(const Raster& raster) { impl_->setRaster(raster); }
 

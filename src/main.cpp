@@ -13,11 +13,11 @@
 
 #include <charconv>
 #include <cmath>
-#include <deque>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <list>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -513,6 +513,14 @@ struct ChartStats {
         }
     }
 
+    void remove(const chart::Chart& entry) {
+        --cells;
+        batches -= entry.tiles.size();
+        for (const auto& tile : entry.tiles) {
+            triangles -= tile.vertices.size() / 3;
+        }
+    }
+
     void print() const {
         std::cout << "Ready with " << cells << " ENC cell(s), " << batches
                   << " render batches and " << triangles << " triangles" << std::endl;
@@ -571,11 +579,19 @@ void show(const Options& options) {
     const auto& requestedView = options.view ? options.view : options.sources.area;
     Interaction interaction(window.get(), initialBounds(requestedView), options.view.has_value(),
                             options.view.has_value() && !options.snapshot.empty());
-    std::deque<chart::Chart> charts;
+    std::list<chart::Chart> charts;
     std::vector<chart::Bounds> bounds;
     chart::Renderer renderer(window.get());
     std::cout << "Vulkan device " << renderer.deviceName() << std::endl;
-    chart::BackgroundLoader loader(options.sources);
+    const bool batchMode = options.frames != 0 || !options.snapshot.empty();
+    const bool followViewport = !batchMode && options.sources.localInputs.empty() &&
+        (!options.sources.offline || std::filesystem::is_regular_file(options.sources.cacheDirectory /
+                                                                     "noaa" / "catalog-v1.txt"));
+    auto startupSources = options.sources;
+    if (followViewport && startupSources.area) {
+        startupSources.areaUsageBand = chart::noaaViewport(interaction.view(), windowSize(window.get())).maxUsageBand;
+    }
+    chart::BackgroundLoader loader(std::move(startupSources), followViewport);
     std::optional<chart::NoaaViewLoader> noaa;
     if (options.portrayal == Portrayal::noaa) {
         const auto event = SDL_RegisterEvents(1);
@@ -589,13 +605,14 @@ void show(const Options& options) {
     bool dirty = true;
     bool moved = false;
     bool finished = false;
+    bool initialReady = false;
+    bool chartsChanged = false;
     bool rasterPending = false;
     bool official = false;
     bool reportedRasterError = false;
     ChartStats stats;
     chart::LoadProgress progress;
     std::string error;
-    const bool batchMode = options.frames != 0 || !options.snapshot.empty();
     const int targetFrames = std::max(1, options.frames);
     int presented = 0;
     std::string title;
@@ -642,26 +659,37 @@ void show(const Options& options) {
         }
         if (auto update = loader.take()) {
             dirty = true;
-            const bool firstCharts = charts.empty();
+            for (const auto& cell : update->retiredCells) {
+                const auto old = std::ranges::find(charts, cell, &chart::Chart::name);
+                if (old != charts.end()) {
+                    renderer.removeChart(*old);
+                    stats.remove(*old);
+                    charts.erase(old);
+                    chartsChanged = true;
+                }
+            }
             for (auto& entry : update->charts) {
                 stats.add(entry);
-                bounds.push_back(entry.bounds);
+                if (!initialReady) bounds.push_back(entry.bounds);
                 renderer.addChart(charts.emplace_back(std::move(entry)));
+                chartsChanged = true;
             }
-            if (!requestedView && !update->charts.empty()) {
-                interaction.setHome(chart::combinedBounds(bounds), firstCharts || !moved);
+            if (!initialReady && !requestedView && !update->charts.empty()) {
+                interaction.setHome(chart::combinedBounds(bounds), !moved);
             }
             if (update->progress) {
                 progress = std::move(*update->progress);
             }
+            finished = update->finished;
             if (update->finished) {
-                finished = true;
                 error = std::move(update->error);
-                if (stats.cells != 0) {
+                if (stats.cells != 0 && chartsChanged) {
                     stats.print();
-                } else if (error.empty()) {
+                } else if (!initialReady && stats.cells == 0 && error.empty()) {
                     error = "No ENC charts were loaded";
                 }
+                chartsChanged = false;
+                initialReady = true;
                 if (!error.empty()) {
                     if (batchMode) {
                         throw std::runtime_error(error);
@@ -675,6 +703,9 @@ void show(const Options& options) {
             continue;
         }
         const chart::View view = interaction.view();
+        if (followViewport && initialReady) {
+            loader.requestViewport(chart::noaaViewport(view, windowSize(window.get())));
+        }
         if (noaa && (requestedView || !charts.empty())) {
             int drawableWidth{}, drawableHeight{};
             SDL_Vulkan_GetDrawableSize(window.get(), &drawableWidth, &drawableHeight);

@@ -5,6 +5,7 @@
 
 #include <libxml/xmlreader.h>
 
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <system_error>
 
@@ -26,6 +28,11 @@ namespace fs = std::filesystem;
 constexpr auto catalogFormat = "NOAA-ENC-COVERAGE-1";
 constexpr std::size_t maxRecords = 100'000;
 constexpr std::uintmax_t maxIndexBytes = 16U << 20;
+constexpr std::size_t maxViewportCells = 32;
+constexpr double radians = 0.017453292519943295;
+constexpr double meanEarthRadius = 6'371'008.8;
+constexpr double metresPerNauticalMile = 1'852.0;
+constexpr double prefetchAngularRadius = 200 * metresPerNauticalMile / meanEarthRadius;
 
 struct Record {
     std::string cell;
@@ -294,37 +301,16 @@ std::vector<Record> openCatalog(const fs::path& directory, bool refresh, bool of
     return records;
 }
 
-} // namespace
-
-NoaaArea parseNoaaArea(std::string_view coordinates) {
-    NoaaArea area{};
-    for (auto* field : {&area.west, &area.south, &area.east, &area.north}) {
-        const auto comma = coordinates.find(',');
-        auto part = coordinates.substr(0, comma);
-        const auto value = readNumber(part);
-        if (!value || !trim(part).empty() || (field == &area.north) != (comma == std::string_view::npos)) {
-            throw std::invalid_argument("--area requires four decimal coordinates in west,south,east,north order");
-        }
-        *field = *value;
-        if (comma != std::string_view::npos) {
-            coordinates.remove_prefix(comma + 1);
-        }
-    }
-    if (!validArea(area)) {
-        throw std::invalid_argument("--area requires longitude in [-180,180], latitude in [-90,90], and a nonempty area");
-    }
-    return area;
-}
-
-std::vector<std::string> noaaCellsForArea(const NoaaArea& area, const fs::path& cacheDir, bool refresh,
-                                         bool offline, std::stop_token stop) {
+Bounds areaBounds(const NoaaArea& area) {
     if (!validArea(area)) {
         throw std::invalid_argument("Invalid NOAA chart area");
     }
-    const Bounds request{area.west, area.south, area.east + (area.east < area.west ? 360.0 : 0.0), area.north};
+    return {area.west, area.south, area.east + (area.east < area.west ? 360.0 : 0.0), area.north};
+}
+
+std::vector<std::string> cellsForArea(Bounds request, const std::vector<Record>& records, std::stop_token stop) {
     const Point center = request.center();
-    const double longitudeScale = std::cos(center.y * 0.017453292519943295);
-    const auto records = openCatalog(cacheDir / "noaa", refresh, offline, stop);
+    const double longitudeScale = std::cos(center.y * radians);
 
     std::map<std::string, double> distances;
     for (const auto& record : records) {
@@ -357,6 +343,152 @@ std::vector<std::string> noaaCellsForArea(const NoaaArea& area, const fs::path& 
                std::pair{distances.at(second), std::string_view(second)};
     });
     return cells;
+}
+
+std::vector<std::string> visibleCells(const NoaaViewport& viewport, Bounds bounds,
+                                      const std::vector<Record>& records, const fs::path& downloadDir,
+                                      bool offline, std::stop_token stop) {
+    auto cells = cellsForArea(bounds, records, stop);
+    if (offline) {
+        std::erase_if(cells, [&](const std::string& cell) {
+            checkStop(stop);
+            return !fs::is_regular_file(downloadDir / (cell + ".zip"));
+        });
+    }
+    if (!cells.empty()) {
+        // If NOAA has only detailed coverage in this area, allow its coarsest band.
+        const auto band = std::max(viewport.maxUsageBand, static_cast<unsigned>(cells.front()[2] - '0'));
+        std::erase_if(cells, [&](const std::string& cell) { return static_cast<unsigned>(cell[2] - '0') > band; });
+    }
+    return cells;
+}
+
+NoaaViewSelection nearestCells(Point center, const std::vector<Record>& records,
+                               const std::vector<std::string>& visible, const fs::path& downloadDir,
+                               bool offline, std::stop_token stop) {
+    const std::set<std::string_view> visibleIds(visible.begin(), visible.end());
+    const double sine = std::sin(center.y * radians);
+    const double cosine = std::cos(center.y * radians);
+    const double limit = std::cos(prefetchAngularRadius);
+    std::map<std::string_view, double> distances;
+    for (const auto& record : records) {
+        checkStop(stop);
+        const auto& bounds = record.coverage;
+        const bool onScreen = visibleIds.contains(record.cell);
+        if (!onScreen &&
+            std::max(bounds.south - center.y, center.y - bounds.north) * radians > prefetchAngularRadius) {
+            continue;
+        }
+        // The nearest longitude is on the nearest world copy of the rectangle.
+        // For that longitude, maximize the spherical dot product over latitude.
+        const double delta = std::abs(std::remainder(bounds.center().x - center.x, 360.0));
+        const double longitudeGap = std::max(0.0, delta - (bounds.east - bounds.west) * 0.5);
+        const double longitudeFactor = cosine * std::cos(longitudeGap * radians);
+        const double south = bounds.south * radians;
+        const double north = bounds.north * radians;
+        const auto proximity = [&](double latitude) {
+            return sine * std::sin(latitude) + longitudeFactor * std::cos(latitude);
+        };
+        const double closest = std::clamp(std::atan2(sine, longitudeFactor), south, north);
+        const double cosineDistance = std::min(1.0, std::max({proximity(closest), proximity(south), proximity(north)}));
+        if (onScreen || cosineDistance >= limit) {
+            const auto [entry, inserted] = distances.try_emplace(record.cell, -cosineDistance);
+            if (!inserted) {
+                entry->second = std::min(entry->second, -cosineDistance);
+            }
+        }
+    }
+
+    std::vector<std::pair<double, std::string_view>> ordered;
+    ordered.reserve(distances.size());
+    for (const auto& [cell, distance] : distances) {
+        ordered.emplace_back(distance, cell);
+    }
+    std::ranges::sort(ordered);
+    NoaaViewSelection selection;
+    for (const auto& [negativeCosineDistance, cell] : ordered) {
+        checkStop(stop);
+        if (selection.visible.size() < maxViewportCells && visibleIds.contains(cell)) {
+            selection.visible.emplace_back(cell);
+        } else if (-negativeCosineDistance >= limit &&
+                   (!offline || fs::is_regular_file(downloadDir / (std::string(cell) + ".zip")))) {
+            selection.nearby.emplace_back(cell);
+        }
+    }
+    return selection;
+}
+
+} // namespace
+
+NoaaArea parseNoaaArea(std::string_view coordinates) {
+    NoaaArea area{};
+    for (auto* field : {&area.west, &area.south, &area.east, &area.north}) {
+        const auto comma = coordinates.find(',');
+        auto part = coordinates.substr(0, comma);
+        const auto value = readNumber(part);
+        if (!value || !trim(part).empty() || (field == &area.north) != (comma == std::string_view::npos)) {
+            throw std::invalid_argument("--area requires four decimal coordinates in west,south,east,north order");
+        }
+        *field = *value;
+        if (comma != std::string_view::npos) {
+            coordinates.remove_prefix(comma + 1);
+        }
+    }
+    if (!validArea(area)) {
+        throw std::invalid_argument("--area requires longitude in [-180,180], latitude in [-90,90], and a nonempty area");
+    }
+    return area;
+}
+
+std::vector<std::string> noaaCellsForArea(const NoaaArea& area, const fs::path& cacheDir, bool refresh,
+                                         bool offline, std::stop_token stop) {
+    const auto bounds = areaBounds(area);
+    return cellsForArea(bounds, openCatalog(cacheDir / "noaa", refresh, offline, stop), stop);
+}
+
+NoaaViewport noaaViewport(View view, Point logicalSize) {
+    const double halfWidth = logicalSize.x * view.metersPerPixel * 0.5;
+    const double halfHeight = logicalSize.y * view.metersPerPixel * 0.5;
+    constexpr double radius = metersPerDegree / radians;
+    const auto latitude = [&](double y) {
+        return std::atan(std::sinh(std::clamp(y, -worldWidth * 0.5, worldWidth * 0.5) / radius)) / radians;
+    };
+    const auto longitude = [](double x) {
+        return std::clamp(std::remainder(x, worldWidth) / metersPerDegree, -180.0, 180.0);
+    };
+    const bool wholeWorld = halfWidth >= worldWidth * 0.5;
+    const NoaaArea area{wholeWorld ? -180.0 : longitude(view.center.x - halfWidth),
+                        latitude(view.center.y - halfHeight),
+                        wholeWorld ? 180.0 : longitude(view.center.x + halfWidth),
+                        latitude(view.center.y + halfHeight)};
+
+    // Promote progressively from overview to berthing as display scale approaches
+    // each NOAA usage band, using ground distance and the ENC display pixel size.
+    constexpr std::array bandScales{2'000'000.0, 700'000.0, 200'000.0, 65'000.0, 15'000.0};
+    const double scale = view.metersPerPixel / (std::cosh(view.center.y / radius) * 0.00028);
+    const auto band = 1U + static_cast<unsigned>(std::ranges::count_if(bandScales,
+        [&](double limit) { return scale <= limit; }));
+    return {area, band, std::pair{longitude(view.center.x), latitude(view.center.y)}};
+}
+
+std::vector<std::string> noaaCellsForViewport(const NoaaViewport& viewport, const fs::path& cacheDir,
+                                             bool refresh, bool offline, std::stop_token stop) {
+    const auto bounds = areaBounds(viewport.area);
+    const auto downloads = cacheDir / "noaa";
+    auto cells = visibleCells(viewport, bounds, openCatalog(downloads, refresh, offline, stop), downloads,
+                              offline, stop);
+    cells.resize(std::min(cells.size(), maxViewportCells));
+    return cells;
+}
+
+NoaaViewSelection noaaCellsForViewportAndNearby(const NoaaViewport& viewport, const fs::path& cacheDir,
+                                                bool refresh, bool offline, std::stop_token stop) {
+    const auto bounds = areaBounds(viewport.area);
+    const auto downloads = cacheDir / "noaa";
+    const auto records = openCatalog(downloads, refresh, offline, stop);
+    const auto visible = visibleCells(viewport, bounds, records, downloads, offline, stop);
+    const auto center = viewport.center ? Point{viewport.center->first, viewport.center->second} : bounds.center();
+    return nearestCells(center, records, visible, downloads, offline, stop);
 }
 
 } // namespace chart
