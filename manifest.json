@@ -1,6 +1,6 @@
 {
-  "revision": "a22ededfe25a8a16c290c106e6e9d2fe0f773d93",
-  "plotter_sha256": "3ce6da4a4627c5a166349f0520c2e2d77631799073449223fecfe2ecdbd869c4",
+  "revision": "42b93d5a38a813fb49a278c393eafdd5ac8339bc",
+  "plotter_sha256": "324bcc026fed7f64712125ec61796fc5b9eb64273016dc7b464398abea11ee56",
   "capture_backend": "Experiment 3 native Vulkan framebuffer",
   "noaa_comparisons": [
     {
@@ -47,7 +47,7 @@
       "noaa_identify_datasets_url": "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/MapServer/exts/MaritimeChartService/MapServer/identifyDatasets?mapExtent=-7897720.5777523033%2C5209731.5422940161%2C-7887160.5777523033%2C5216771.5422940161&insr=3857&imageDisplay=1200%2C800%2C96&returnGeometry=false&full=true&outFields=dsnm%2Cedtn%2Cupdn%2Cisdt%2Cuadt%2Ccscl&f=json",
       "noaa_datasets": "noaa/boston-outer-harbor-datasets.json",
       "noaa_getmap_url": "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/MapServer/exts/MaritimeChartService/WMSServer?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=0%2C1%2C2%2C3%2C4%2C5%2C6%2C7&STYLES=&CRS=EPSG%3A3857&FORMAT=image%2Fpng&BBOX=-7897720.5777523033%2C5209731.5422940161%2C-7887160.5777523033%2C5216771.5422940161&WIDTH=1200&HEIGHT=800",
-      "retrieved_utc": "2026-12-05T04:36:01.556382+00:00",
+      "retrieved_utc": "2026-12-05T05:13:10.940894+00:00",
       "native": {
         "path": "noaa/boston-outer-harbor-native.png",
         "sha256": "41f702cbdc27a9e6aca6b864ad18c2af820983b1671410e8b1483d1d8e862f9d"
@@ -114,7 +114,7 @@
       "noaa_identify_datasets_url": "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/MapServer/exts/MaritimeChartService/MapServer/identifyDatasets?mapExtent=-8242971.3474996975%2C4965537.7904193494%2C-8237211.3474996975%2C4969377.7904193494&insr=3857&imageDisplay=1200%2C800%2C96&returnGeometry=false&full=true&outFields=dsnm%2Cedtn%2Cupdn%2Cisdt%2Cuadt%2Ccscl&f=json",
       "noaa_datasets": "noaa/new-york-harbor-datasets.json",
       "noaa_getmap_url": "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/MapServer/exts/MaritimeChartService/WMSServer?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=0%2C1%2C2%2C3%2C4%2C5%2C6%2C7&STYLES=&CRS=EPSG%3A3857&FORMAT=image%2Fpng&BBOX=-8242971.3474996984%2C4965537.7904193504%2C-8237211.3474996984%2C4969377.7904193504&WIDTH=1200&HEIGHT=800",
-      "retrieved_utc": "2026-12-05T04:36:11.139417+00:00",
+      "retrieved_utc": "2026-12-05T05:13:15.565054+00:00",
       "native": {
         "path": "noaa/new-york-harbor-native.png",
         "sha256": "05096d752ef1cae638dedabb6b51313aa14ff4a6b4d5a4d4d64513542467768f"
@@ -191,7 +191,7 @@
       "noaa_identify_datasets_url": "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/MapServer/exts/MaritimeChartService/MapServer/identifyDatasets?mapExtent=-13636059.564581107%2C4550726.2081421111%2C-13627419.564581107%2C4556486.2081421111&insr=3857&imageDisplay=1200%2C800%2C96&returnGeometry=false&full=true&outFields=dsnm%2Cedtn%2Cupdn%2Cisdt%2Cuadt%2Ccscl&f=json",
       "noaa_datasets": "noaa/golden-gate-datasets.json",
       "noaa_getmap_url": "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/MapServer/exts/MaritimeChartService/WMSServer?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=0%2C1%2C2%2C3%2C4%2C5%2C6%2C7&STYLES=&CRS=EPSG%3A3857&FORMAT=image%2Fpng&BBOX=-13636059.564581107%2C4550726.2081421111%2C-13627419.564581107%2C4556486.2081421129&WIDTH=1200&HEIGHT=800",
-      "retrieved_utc": "2026-12-05T04:36:22.052581+00:00",
+      "retrieved_utc": "2026-12-05T05:13:20.433483+00:00",
       "native": {
         "path": "noaa/golden-gate-native.png",
         "sha256": "d48421f88da9d24169e324640c9efe693df1b7346d62157595172260ec2b8cad"
@@ -299,6 +299,5 @@
         "sha256": "26f6905199cea3a19ef4297a242b0566393e466b3639ab0fa7d959e65f567123"
       }
     ]
-  },
-  "source_tree_sha": "237848e75825a11ed28a1156640296095240c3f7"
+  }
 }
