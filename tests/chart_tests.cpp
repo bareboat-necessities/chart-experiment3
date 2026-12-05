@@ -129,6 +129,46 @@ void testNoaaPrefetch(const fs::path& root) {
         "Offline selection included cells without cached ZIPs");
 }
 
+void testOfflineCoverage(const fs::path& root) {
+    const auto downloads = root / "noaa";
+    fs::create_directories(downloads);
+    {
+        std::ofstream catalog(downloads / "catalog-v1.txt");
+        catalog << "NOAA-ENC-COVERAGE-1 5\n"
+                << "US3WESTA 179 -1 180 0\n"
+                << "US4WESTB 179 0 180 1\n"
+                << "US5WESTC 179.2 -0.5 179.8 0.5\n"
+                << "US5EASTA -180 -1 -179 1\n"
+                << "US6EASTB -179.8 -0.8 -179.2 0.8\n";
+    }
+    for (const auto* cell : {"US3WESTA", "US4WESTB", "US5WESTC", "US5EASTA", "US6EASTB"}) {
+        std::ofstream archive(downloads / (std::string(cell) + ".zip"));
+    }
+    const chart::NoaaViewport viewport{{179, -1, -179, 1}, 4};
+    const std::vector<std::string> normal{"US3WESTA", "US4WESTB"};
+    const std::vector<std::string> offline{"US3WESTA", "US4WESTB", "US5EASTA"};
+    expect(chart::noaaCellsForViewport(viewport, root, false, false) == normal,
+           "Online viewport selection bypassed the requested scale bands");
+    expect(chart::noaaCellsForViewport(viewport, root, false, true) == offline,
+           "Offline coverage missed a cached gap or loaded a redundant detail cell");
+    expect(chart::noaaCellsForViewportAndNearby(viewport, root, false, true).visible == offline,
+           "Offline viewport tracking lost the cached gap across the antimeridian");
+}
+
+void testNoaaSession(const fs::path& root) {
+    expect(!chart::readNoaaSession(root), "A missing NOAA session should fall back to normal startup");
+    const chart::NoaaSession source{{{-7900000.123456789, 5200000.987654321}, 3.141592653589793},
+                                    {"US5BOSCD", "US5BOSCE"}};
+    chart::writeNoaaSession(root, source);
+    const auto restored = chart::readNoaaSession(root);
+    expect(restored && restored->view.center.x == source.view.center.x &&
+           restored->view.center.y == source.view.center.y &&
+           restored->view.metersPerPixel == source.view.metersPerPixel && restored->cells == source.cells,
+           "The cached NOAA session changed the viewport or chart IDs");
+    std::ofstream(root / "last-noaa-view", std::ios::app) << "unexpected-data\n";
+    expect(!chart::readNoaaSession(root), "Accepted a malformed NOAA session");
+}
+
 void testCache(const fs::path& path) {
     const std::array<chart::Vertex, 6> vertices{{
         {0, 0, 0, 0, chart::color(70, 20, 200)},
@@ -214,9 +254,11 @@ int main() {
     int result = 0;
     try {
         testNavigation();
+        testNoaaSession(fs::path(temp) / "session");
         testCache(fs::path(temp) / "cache.mesh");
         testNoaaArea(fs::path(temp));
         testNoaaPrefetch(fs::path(temp) / "prefetch");
+        testOfflineCoverage(fs::path(temp) / "offline");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;

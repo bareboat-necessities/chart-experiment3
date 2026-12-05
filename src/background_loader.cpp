@@ -76,9 +76,10 @@ void warmNearby(ChartLoader& loader, const ChartSources& sources, const std::vec
 
 } // namespace
 
-BackgroundLoader::BackgroundLoader(ChartSources sources, bool followViewport)
+BackgroundLoader::BackgroundLoader(ChartSources sources, bool followViewport, bool pinStartupCells)
     : wakeEvent_(registerWakeEvent()),
       followViewport_(followViewport),
+      pinStartupCells_(pinStartupCells),
       worker_([this, sources = std::move(sources)](std::stop_token stop) mutable {
           load(std::move(sources), stop);
       }) {}
@@ -124,11 +125,13 @@ void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
     ChartLoader loader;
     std::unordered_set<std::string> loaded;
     std::unordered_set<std::string> startupCells;
-    for (const auto& cell : sources.noaaCells) {
-        try {
-            startupCells.insert(normalizeNoaaCell(cell));
-        } catch (const std::exception&) {
-            // The initial batch reports invalid cell IDs alongside other source errors.
+    if (pinStartupCells_) {
+        for (const auto& cell : sources.noaaCells) {
+            try {
+                startupCells.insert(normalizeNoaaCell(cell));
+            } catch (const std::exception&) {
+                // The initial batch reports invalid cell IDs alongside other source errors.
+            }
         }
     }
     const auto loadBatch = [&](std::stop_token token) {

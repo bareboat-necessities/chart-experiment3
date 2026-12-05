@@ -345,6 +345,89 @@ std::vector<std::string> cellsForArea(Bounds request, const std::vector<Record>&
     return cells;
 }
 
+Bounds intersection(Bounds first, Bounds second) {
+    return {std::max(first.west, second.west), std::max(first.south, second.south),
+            std::min(first.east, second.east), std::min(first.north, second.north)};
+}
+
+bool hasArea(Bounds bounds) {
+    constexpr double edgeTolerance = 1e-9;
+    return bounds.east - bounds.west > edgeTolerance && bounds.north - bounds.south > edgeTolerance;
+}
+
+void subtractCoverage(std::vector<Bounds>& gaps, Bounds coverage) {
+    std::vector<Bounds> pieces;
+    std::erase_if(gaps, [&](Bounds gap) {
+        const auto overlap = intersection(gap, coverage);
+        if (!hasArea(overlap)) return false;
+        for (const auto piece : {Bounds{gap.west, gap.south, overlap.west, gap.north},
+                                 Bounds{overlap.east, gap.south, gap.east, gap.north},
+                                 Bounds{overlap.west, gap.south, overlap.east, overlap.south},
+                                 Bounds{overlap.west, overlap.north, overlap.east, gap.north}}) {
+            if (hasArea(piece)) pieces.push_back(piece);
+        }
+        return true;
+    });
+    gaps.insert(gaps.end(), pieces.begin(), pieces.end());
+}
+
+std::vector<std::string> fillOfflineCoverage(const std::vector<std::string>& cells, unsigned band,
+                                              Bounds view, const std::vector<Record>& records,
+                                              std::stop_token stop) {
+    const auto finer = std::ranges::find_if(cells, [&](const auto& cell) {
+        return static_cast<unsigned>(cell[2] - '0') > band;
+    });
+    std::vector<std::string> selected(cells.begin(), finer);
+    if (finer == cells.end() || selected.size() >= maxViewportCells) return selected;
+
+    const std::set<std::string_view> cached(cells.begin(), cells.end());
+    std::map<std::string_view, std::vector<Bounds>> footprints;
+    const double center = view.center().x;
+    for (const auto& record : records) {
+        checkStop(stop);
+        if (!cached.contains(record.cell)) continue;
+        const double recordCenter = record.coverage.center().x;
+        const double nearest = center + std::remainder(recordCenter - center, 360.0) - recordCenter;
+        for (const auto shift : {nearest, nearest - 360.0, nearest + 360.0}) {
+            auto coverage = record.coverage;
+            coverage.west += shift;
+            coverage.east += shift;
+            const auto clipped = intersection(view, coverage);
+            if (hasArea(clipped)) footprints[record.cell].push_back(clipped);
+        }
+    }
+
+    // Use indexed coverage rectangles to avoid loading finer copies over areas
+    // already covered by selectably scaled charts. The renderer uses real cell coverage.
+    constexpr std::size_t maxGapPieces = 4096;
+    std::vector<Bounds> gaps{view};
+    const auto visit = [&](std::string_view cell, bool addIfUncovered) {
+        const auto found = footprints.find(cell);
+        if (found == footprints.end()) return true;
+        if (addIfUncovered) {
+            const bool uncovered = std::ranges::any_of(found->second, [&](Bounds footprint) {
+                return std::ranges::any_of(gaps, [&](Bounds gap) { return hasArea(intersection(gap, footprint)); });
+            });
+            if (!uncovered) return true;
+            selected.emplace_back(cell);
+        }
+        for (const auto footprint : found->second) {
+            checkStop(stop);
+            subtractCoverage(gaps, footprint);
+            if (gaps.empty() || gaps.size() > maxGapPieces) return false;
+        }
+        return true;
+    };
+    for (const auto& cell : selected) {
+        if (!visit(cell, false)) return selected;
+    }
+    for (auto it = finer; it != cells.end() && selected.size() < maxViewportCells; ++it) {
+        checkStop(stop);
+        if (!visit(*it, true)) break;
+    }
+    return selected;
+}
+
 std::vector<std::string> visibleCells(const NoaaViewport& viewport, Bounds bounds,
                                       const std::vector<Record>& records, const fs::path& downloadDir,
                                       bool offline, std::stop_token stop) {
@@ -358,6 +441,7 @@ std::vector<std::string> visibleCells(const NoaaViewport& viewport, Bounds bound
     if (!cells.empty()) {
         // If NOAA has only detailed coverage in this area, allow its coarsest band.
         const auto band = std::max(viewport.maxUsageBand, static_cast<unsigned>(cells.front()[2] - '0'));
+        if (offline) return fillOfflineCoverage(cells, band, bounds, records, stop);
         std::erase_if(cells, [&](const std::string& cell) { return static_cast<unsigned>(cell[2] - '0') > band; });
     }
     return cells;

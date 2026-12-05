@@ -167,6 +167,10 @@ std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop
     return key;
 }
 
+bool simplifiedSymbols(const NativePortrayalOptions& portrayal) {
+    return portrayal.simplified_symbols.value_or(false);
+}
+
 std::string portrayalKey(const NativePortrayalOptions& portrayal, std::string_view atlasDigest,
                          std::stop_token stop) {
     std::ostringstream key;
@@ -186,7 +190,8 @@ std::string portrayalKey(const NativePortrayalOptions& portrayal, std::string_vi
     append(portrayal.two_shades);
     append(portrayal.shallow_pattern);
     append(portrayal.show_contour_labels);
-    append(portrayal.simplified_symbols);
+    // Key the effective style so default renders share explicit traditional meshes.
+    key << ':' << simplifiedSymbols(portrayal);
     append(portrayal.plain_boundaries);
     append(portrayal.data_quality);
     append(portrayal.shallow_water_dangers);
@@ -219,7 +224,7 @@ PortrayalSettings settingsFor(const NativePortrayalOptions& options, const fs::p
     settings.two_shades = options.two_shades.value_or(!settings.chart_one);
     settings.shallow_pattern = options.shallow_pattern.value_or(false);
     settings.show_contour_labels = options.show_contour_labels.value_or(settings.chart_one);
-    settings.simplified_symbols = options.simplified_symbols.value_or(!settings.chart_one);
+    settings.simplified_symbols = simplifiedSymbols(options);
     settings.plain_boundaries = options.plain_boundaries.value_or(!settings.chart_one);
     settings.data_quality = options.data_quality;
     settings.shallow_water_dangers = options.shallow_water_dangers.value_or(false);
