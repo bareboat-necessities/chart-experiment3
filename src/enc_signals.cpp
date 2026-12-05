@@ -2,6 +2,7 @@
 
 #include <ogr_feature.h>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -32,32 +33,42 @@ std::string_view fieldText(const OGRFeature& feature, const char* field) {
 }
 
 template <class Visit>
+void textCodes(std::string_view values, Visit visit) {
+    values = trim(values);
+    // OGR's flattened string representation can contain a counted list.
+    if (values.starts_with('(') && values.ends_with(')')) {
+        const auto colon = values.find(':');
+        if (colon != std::string_view::npos) {
+            values = values.substr(colon + 1, values.size() - colon - 2);
+        }
+    }
+    while (!values.empty()) {
+        const auto separator = values.find_first_of(",/");
+        const auto value = trim(values.substr(0, separator));
+        if (!value.empty()) {
+            int code{};
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), code);
+            if (error == std::errc{} && end == value.data() + value.size()) {
+                visit(code);
+            }
+        }
+        if (separator == std::string_view::npos) {
+            break;
+        }
+        values.remove_prefix(separator + 1);
+    }
+}
+
+template <class Visit>
 void fieldCodes(const OGRFeature& feature, const char* field, Visit visit) {
     const int index = fieldIndex(feature, field);
     if (index < 0) {
         return;
     }
-    auto decode = [&](std::string_view values) {
-        while (!values.empty()) {
-            const auto separator = values.find_first_of(",/");
-            const auto value = trim(values.substr(0, separator));
-            if (!value.empty()) {
-                int code{};
-                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), code);
-                if (error == std::errc{} && end == value.data() + value.size()) {
-                    visit(code);
-                }
-            }
-            if (separator == std::string_view::npos) {
-                break;
-            }
-            values.remove_prefix(separator + 1);
-        }
-    };
     switch (feature.GetFieldDefnRef(index)->GetType()) {
     case OFTStringList:
         for (auto value = feature.GetFieldAsStringList(index); value && *value; ++value) {
-            decode(*value);
+            textCodes(*value, visit);
         }
         break;
     case OFTIntegerList: {
@@ -72,21 +83,25 @@ void fieldCodes(const OGRFeature& feature, const char* field, Visit visit) {
         visit(feature.GetFieldAsInteger(index));
         break;
     case OFTString:
-        decode(feature.GetFieldAsString(index));
+        textCodes(feature.GetFieldAsString(index), visit);
         break;
     default:
         break;
     }
 }
 
-int scalarCode(const OGRFeature& feature, const char* field) {
+int firstCode(auto enumerate) {
     int result{};
-    fieldCodes(feature, field, [&](int code) {
+    enumerate([&](int code) {
         if (!result) {
             result = code;
         }
     });
     return result;
+}
+
+int scalarCode(const OGRFeature& feature, const char* field) {
+    return firstCode([&](auto visit) { fieldCodes(feature, field, visit); });
 }
 
 template <std::size_t Size>
@@ -104,19 +119,18 @@ void appendWord(std::string& text, std::string_view word) {
     }
 }
 
-std::string quantity(const OGRFeature& feature, const char* field, char unit) {
-    const auto text = fieldText(feature, field);
+std::string quantity(std::string_view text, char unit, double minimum = .005) {
     if (text.empty()) {
         return {};
     }
     double value{};
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) || value < .005) {
+    if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(value) || value < minimum) {
         return {};
     }
     std::array<char, 32> buffer{};
     const auto [last, formatError] = std::to_chars(buffer.data(), buffer.data() + buffer.size(),
-                                                    value, std::chars_format::fixed, 2);
+                                                   value == 0.0 ? 0.0 : value, std::chars_format::fixed, 2);
     if (formatError != std::errc{}) {
         return {};
     }
@@ -240,47 +254,14 @@ std::string lightColors(const OGRFeature& feature) {
     return result;
 }
 
-} // namespace
-
-std::string encLightCode(const OGRFeature& feature) {
-    constexpr std::array<std::string_view, 8> categories{"", "Dir", "", "", "", "Aero", "", "Fog Det Lt"};
-    constexpr std::array<std::string_view, 18> statuses{
-        "", "", "occas", "", "", "", "", "temp", "priv", "", "", "exting", "", "", "", "", "", "U"
-    };
-    const std::string groupText(fieldText(feature, "SIGGRP"));
-    const auto groups = signalGroups(groupText);
-    std::string light = rhythmCode(scalarCode(feature, "LITCHR"), groups);
-    const auto colors = lightColors(feature);
-    if (!light.ends_with(')') || colors.size() > 2) {
-        appendWord(light, colors);
-    } else {
-        light += colors;
-    }
-    appendWord(light, quantity(feature, "SIGPER", 's'));
-    appendWord(light, quantity(feature, "VALNMR", 'M'));
-
-    std::string result;
-    fieldCodes(feature, "CATLIT", [&](int code) { appendWord(result, abbreviation(categories, code)); });
-    appendWord(result, light);
-    fieldCodes(feature, "STATUS", [&](int code) {
-        const auto state = abbreviation(statuses, code);
-        if (!state.empty()) {
-            appendWord(result, "(" + std::string(state) + ")");
-        }
-    });
-    return result;
-}
-
-std::string encFogSignalCode(const OGRFeature& feature) {
+std::string fogSignalCode(int category, std::string_view groupText, std::string_view periodText, int generation) {
     // IHO S-4 B-452 and INT 1 R10-R16. Nautophones, reeds and tyfons use Horn.
     constexpr std::array<std::string_view, 11> types{
         "", "Explos", "Dia", "Siren", "Horn", "Horn", "Horn", "Bell", "Whis", "Gong", "Horn"
     };
-    const auto type = abbreviation(types, scalarCode(feature, "CATFOG"));
-    const std::string groupText(fieldText(feature, "SIGGRP"));
+    const auto type = abbreviation(types, category);
     const auto groups = signalGroups(groupText);
-    const auto period = quantity(feature, "SIGPER", 's');
-    const auto generation = scalarCode(feature, "SIGGEN");
+    const auto period = quantity(periodText, 's');
 
     std::string signals;
     for (const auto group : groups) {
@@ -301,6 +282,57 @@ std::string encFogSignalCode(const OGRFeature& feature) {
         appendWord(result, "(man)");
     }
     return result;
+}
+
+} // namespace
+
+std::string encLightCode(const OGRFeature& feature) {
+    constexpr std::array<std::string_view, 8> categories{"", "Dir", "", "", "", "Aero", "", "Fog Det Lt"};
+    constexpr std::array<std::string_view, 18> statuses{
+        "", "", "occas", "", "", "", "", "temp", "priv", "", "", "exting", "", "", "", "", "", "U"
+    };
+    const std::string groupText(fieldText(feature, "SIGGRP"));
+    const auto groups = signalGroups(groupText);
+    std::string light = rhythmCode(scalarCode(feature, "LITCHR"), groups);
+    const auto colors = lightColors(feature);
+    if (!light.ends_with(')') || colors.size() > 2) {
+        appendWord(light, colors);
+    } else {
+        light += colors;
+    }
+    appendWord(light, quantity(fieldText(feature, "SIGPER"), 's'));
+    appendWord(light, quantity(fieldText(feature, "HEIGHT"), 'm', 0.0));
+    appendWord(light, quantity(fieldText(feature, "VALNMR"), 'M'));
+
+    std::string result;
+    fieldCodes(feature, "CATLIT", [&](int code) { appendWord(result, abbreviation(categories, code)); });
+    appendWord(result, light);
+    fieldCodes(feature, "STATUS", [&](int code) {
+        const auto state = abbreviation(statuses, code);
+        if (!state.empty()) {
+            appendWord(result, "(" + std::string(state) + ")");
+        }
+    });
+    return result;
+}
+
+std::string encFogSignalCode(const OGRFeature& feature) {
+    const auto category = scalarCode(feature, "CATFOG");
+    const auto generation = scalarCode(feature, "SIGGEN");
+    // GDAL may reuse conversion storage between calls to GetFieldAsString.
+    const std::string groupText(fieldText(feature, "SIGGRP"));
+    return fogSignalCode(category, groupText, fieldText(feature, "SIGPER"), generation);
+}
+
+std::string encFogSignalCode(std::span<const std::pair<std::string, std::string>> attributes) {
+    const auto text = [&](std::string_view name) {
+        const auto field = std::ranges::find(attributes, name, &std::pair<std::string, std::string>::first);
+        return field == attributes.end() ? std::string_view{} : trim(field->second);
+    };
+    const auto code = [&](std::string_view name) {
+        return firstCode([&](auto visit) { textCodes(text(name), visit); });
+    };
+    return fogSignalCode(code("CATFOG"), text("SIGGRP"), text("SIGPER"), code("SIGGEN"));
 }
 
 } // namespace chart

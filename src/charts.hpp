@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chart.hpp"
+#include "native_portrayal_options.hpp"
 #include "noaa_catalog.hpp"
 
 #include <filesystem>
@@ -17,6 +18,9 @@ struct ChartSources {
     bool refresh{};
     bool offline{};
     std::optional<NoaaArea> area;
+    NativePortrayalOptions portrayal;
+    std::filesystem::path catalogue;
+    bool allowBasicPortrayal{true};
 };
 
 struct LoadProgress {

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <span>
 #include <string>
+#include <utility>
 
 class OGRFeature;
 
@@ -10,5 +12,6 @@ namespace chart {
 // no usable signal attributes; neither function infers an unencoded rhythm.
 [[nodiscard]] std::string encLightCode(const OGRFeature& feature);
 [[nodiscard]] std::string encFogSignalCode(const OGRFeature& feature);
+[[nodiscard]] std::string encFogSignalCode(std::span<const std::pair<std::string, std::string>> attributes);
 
 } // namespace chart

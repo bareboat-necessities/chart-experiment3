@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -84,15 +86,19 @@ void testNoaaArea(const fs::path& root) {
 }
 
 void testCache(const fs::path& path) {
-    const std::array<chart::Vertex, 3> vertices{{
+    const std::array<chart::Vertex, 6> vertices{{
         {0, 0, 0, 0, chart::color(70, 20, 200)},
         {4, 0, 2, 0, chart::color(70, 20, 201)},
-        {0, 4, 0, 2, chart::color(70, 20, 202)}
+        {0, 4, 0, 2, chart::color(70, 20, 202)},
+        {0, 0, 0, 0, chart::color(255, 255, 255), 0.25F, 0.5F, -3.0F},
+        {0, 0, 2, 0, chart::color(255, 255, 255), 0.75F, 0.5F, -3.0F},
+        {0, 0, 0, 2, chart::color(255, 255, 255), 0.25F, 1.0F, -3.0F}
     }};
     const chart::Bounds bounds{100.0, 200.0, 104.0, 204.0};
     const chart::Chart source{
         "US5CACHE", bounds, 25000, 5,
-        {{{100.0, 200.0}, bounds, 7, 12.0F, {vertices.begin(), vertices.end()}}}
+        {{{100.0, 200.0}, bounds, 7, 12.0F, {vertices.begin(), vertices.end()}}},
+        std::make_shared<const chart::SymbolAtlas>(chart::SymbolAtlas{{0, 0, 0, 255}, 1, 1})
     };
     chart::writeCache(path, source);
     const auto restored = chart::readCache(path);
@@ -102,6 +108,33 @@ void testCache(const fs::path& path) {
     expect(restored.tiles.size() == 1 && restored.tiles.front().vertices.size() == vertices.size() &&
         restored.tiles.front().vertices[2].offsetY == vertices[2].offsetY &&
         restored.tiles.front().vertices[2].rgba == vertices[2].rgba, "Cached chart vertices changed");
+    const auto& solid = restored.tiles.front().vertices.front();
+    const auto& textured = restored.tiles.front().vertices.back();
+    expect(solid.u == -1 && solid.v == 0 && solid.offsetScale == 0, "Solid vertex defaults changed");
+    expect(textured.u == vertices.back().u && textured.v == vertices.back().v &&
+        textured.offsetScale == vertices.back().offsetScale, "Cached atlas vertex changed");
+    expect(!restored.atlas, "The source loader must attach the shared atlas after reading each chart");
+
+    auto invalid = source;
+    auto& vertex = invalid.tiles.front().vertices.back();
+    auto rejectsWrite = [&]() {
+        try {
+            chart::writeCache(path, invalid);
+            return false;
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+    };
+    vertex.v = 1.5F;
+    expect(rejectsWrite(), "Accepted out-of-range atlas coordinates");
+    vertex = vertices.back();
+    vertex.offsetScale = std::numeric_limits<float>::infinity();
+    expect(rejectsWrite(), "Accepted a non-finite reference scale");
+    vertex = vertices.front();
+    expect(rejectsWrite(), "Accepted mixed solid and atlas vertices in the same triangle");
+    expect(chart::readCache(path).tiles.front().vertices.back().u == vertices.back().u,
+        "Failed cache writes replaced the previous mesh");
+
     auto rejects = [&]() {
         try {
             (void)chart::readCache(path);

@@ -1,6 +1,7 @@
 #include "charts.hpp"
 
 #include "cache.hpp"
+#include "catalogue.hpp"
 #include "enc.hpp"
 #include "noaa.hpp"
 
@@ -16,9 +17,12 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <locale>
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -113,7 +117,8 @@ std::vector<fs::path> localCellUpdates(const fs::path& base) {
     return inputs;
 }
 
-std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop) {
+std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop,
+                        std::string_view context = {}) {
     using Digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
     Digest digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
@@ -124,6 +129,9 @@ std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop
             throw std::runtime_error("Could not hash chart source");
         }
     };
+    if (!context.empty()) {
+        update(context.data(), context.size());
+    }
     std::array<char, 64 * 1024> buffer{};
     for (const auto& path : paths) {
         checkStop(stop);
@@ -159,29 +167,144 @@ std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop
     return key;
 }
 
-Chart compileFile(const fs::path& path, std::stop_token stop) {
-    checkStop(stop);
-    std::cerr << "Preprocessing " << path.filename().string() << '\n';
-    return compileEnc(path, stop);
+std::string portrayalKey(const NativePortrayalOptions& portrayal, std::string_view atlasDigest,
+                         std::stop_token stop) {
+    std::ostringstream key;
+    key.imbue(std::locale::classic());
+    key.precision(std::numeric_limits<double>::max_digits10);
+    key << atlasDigest << ':' << static_cast<int>(portrayal.palette);
+    const auto append = [&](const auto& value) {
+        key << ':';
+        if (value) {
+            key << *value;
+        }
+    };
+    append(portrayal.safety_depth);
+    append(portrayal.safety_contour);
+    append(portrayal.shallow_contour);
+    append(portrayal.deep_contour);
+    append(portrayal.two_shades);
+    append(portrayal.shallow_pattern);
+    append(portrayal.show_contour_labels);
+    append(portrayal.simplified_symbols);
+    append(portrayal.plain_boundaries);
+    append(portrayal.data_quality);
+    append(portrayal.shallow_water_dangers);
+    if (portrayal.date_range) {
+        key << ':' << portrayal.date_range->first.time_since_epoch().count()
+            << ',' << portrayal.date_range->last.time_since_epoch().count();
+    }
+    return fingerprint({}, stop, key.str());
 }
 
-Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::string& cell,
-               std::stop_token stop) {
-    const auto mesh = meshes / ("noaa-" + cell + ".mesh");
-    const CacheLock lock(mesh.string() + ".lock", stop);
-    if (!sources.refresh) {
-        if (auto cached = cachedChart(mesh)) {
-            return std::move(*cached);
+bool chartOneCell(const fs::path& path) {
+    auto stem = path.stem().string();
+    for (auto& character : stem) {
+        if (character >= 'a' && character <= 'z') {
+            character = static_cast<char>(character - 'a' + 'A');
         }
     }
+    return stem == "AA4C1XMS" || (stem.size() == 8 && stem.starts_with("AA5C1"));
+}
 
+PortrayalSettings settingsFor(const NativePortrayalOptions& options, const fs::path& path) {
+    PortrayalSettings settings;
+    settings.chart_one = chartOneCell(path);
+    settings.safety_depth = options.safety_depth.value_or(settings.chart_one ? 8.0 : settings.safety_depth);
+    settings.safety_contour = options.safety_contour.value_or(settings.chart_one ? 10.0 : settings.safety_contour);
+    settings.shallow_contour = options.shallow_contour.value_or(
+        std::min(settings.shallow_contour, settings.safety_contour));
+    settings.deep_contour = options.deep_contour.value_or(
+        std::max(settings.deep_contour, settings.safety_contour));
+    settings.two_shades = options.two_shades.value_or(!settings.chart_one);
+    settings.shallow_pattern = options.shallow_pattern.value_or(false);
+    settings.show_contour_labels = options.show_contour_labels.value_or(settings.chart_one);
+    settings.simplified_symbols = options.simplified_symbols.value_or(!settings.chart_one);
+    settings.plain_boundaries = options.plain_boundaries.value_or(!settings.chart_one);
+    settings.data_quality = options.data_quality;
+    settings.shallow_water_dangers = options.shallow_water_dangers.value_or(false);
+    settings.date_range = options.date_range;
+    if (!settings.two_shades &&
+        (settings.shallow_contour > settings.safety_contour || settings.safety_contour > settings.deep_contour)) {
+        throw std::invalid_argument("Four depth shades require shallow contour <= safety contour <= deep contour");
+    }
+    return settings;
+}
+
+class ChartCompiler {
+public:
+    ChartCompiler(const ChartSources& sources, std::stop_token stop) : sources_(sources) {
+        checkStop(stop);
+        const auto cache = sources.cacheDirectory / "meshes" / CHART_CACHE_VERSION;
+        try {
+            catalogue_.emplace(sources.cacheDirectory, sources.catalogue, sources.offline, sources.portrayal.palette);
+        } catch (const std::exception& error) {
+            if (!sources.allowBasicPortrayal || !sources.catalogue.empty()) {
+                throw;
+            }
+            std::cerr << "IHO portrayal unavailable: " << error.what()
+                      << "\nUsing basic native portrayal\n";
+        }
+        meshes_ = cache / (catalogue_ ? portrayalKey(sources.portrayal, catalogue_->atlasDigest(), stop)
+                                      : "basic");
+        fs::create_directories(meshes_);
+    }
+
+    const fs::path& meshes() const { return meshes_; }
+    bool basicPortrayal() const { return !catalogue_; }
+
+    std::optional<Chart> read(const fs::path& mesh) const {
+        auto result = cachedChart(mesh);
+        if (result && catalogue_) {
+            result->atlas = catalogue_->atlas();
+        }
+        return result;
+    }
+
+    Chart compile(const fs::path& path, std::stop_token stop) {
+        checkStop(stop);
+        std::cerr << "Preprocessing " << path.filename().string() << '\n';
+        if (catalogue_) {
+            auto result = catalogue_->compile(path, settingsFor(sources_.portrayal, path), stop);
+            result.atlas = catalogue_->atlas();
+            return result;
+        }
+        return compileEnc(path, stop);
+    }
+
+private:
+    const ChartSources& sources_;
+    std::optional<CatalogueCompiler> catalogue_;
+    fs::path meshes_;
+};
+
+Chart loadNoaa(const ChartSources& sources, ChartCompiler& compiler, const std::string& cell,
+               std::stop_token stop) {
+    const auto& meshes = compiler.meshes();
     const auto downloads = sources.cacheDirectory / "noaa";
+    fs::create_directories(downloads);
     const auto saved = downloads / (cell + ".zip");
+    // Refresh and profile-specific preparation share the same downloaded ZIP.
+    const CacheLock lock(saved.string() + ".lock", stop);
     if (sources.offline && !fs::is_regular_file(saved)) {
+        if (compiler.basicPortrayal()) {
+            const auto previous = sources.cacheDirectory / "meshes" / "s57-portrayal-3" /
+                                  ("noaa-" + cell + ".mesh");
+            if (auto cached = compiler.read(previous)) {
+                return std::move(*cached);
+            }
+        }
         throw std::runtime_error("No downloaded NOAA cell available offline for " + cell);
     }
 
     auto prepare = [&](const fs::path& zip) {
+        const auto key = fingerprint({zip}, stop);
+        const auto mesh = meshes / ("noaa-" + cell + '-' + key + ".mesh");
+        if (!sources.refresh) {
+            if (auto cached = compiler.read(mesh)) {
+                return std::move(*cached);
+            }
+        }
         const TemporaryDirectory temporary(meshes);
         const auto paths = extractEncArchive(zip, temporary.path(), stop);
         const auto base = std::ranges::find_if(paths, [&](const fs::path& path) {
@@ -190,10 +313,11 @@ Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::s
         if (base == paths.end()) {
             throw std::runtime_error("NOAA archive did not contain " + cell + ".000");
         }
-        return compileFile(*base, stop);
+        auto result = compiler.compile(*base, stop);
+        writeCache(mesh, result);
+        return result;
     };
     auto downloadAndPrepare = [&] {
-        fs::create_directories(downloads);
         const TemporaryDirectory temporary(downloads);
         const auto zip = downloadNoaaCell(cell, temporary.path(), true, stop);
         auto result = prepare(zip);
@@ -201,30 +325,26 @@ Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::s
         return result;
     };
 
-    Chart result;
     if (!sources.refresh && fs::is_regular_file(saved)) {
         try {
-            result = prepare(saved);
+            return prepare(saved);
         } catch (const std::exception&) {
             if (sources.offline || stop.stop_requested()) {
                 throw;
             }
-            result = downloadAndPrepare();
         }
-    } else {
-        result = downloadAndPrepare();
     }
-    writeCache(mesh, result);
-    return result;
+    return downloadAndPrepare();
 }
 
-Chart loadLocalCell(const fs::path& source, const fs::path& meshes, std::stop_token stop) {
+Chart loadLocalCell(const fs::path& source, ChartCompiler& compiler, std::stop_token stop) {
     const std::string key = fingerprint(localCellUpdates(source), stop);
-    const auto mesh = meshes / ("cell-" + key + ".mesh");
-    if (auto cached = cachedChart(mesh)) {
+    const auto mesh = compiler.meshes() / ("cell-" + key + ".mesh");
+    const CacheLock lock(mesh.string() + ".lock", stop);
+    if (auto cached = compiler.read(mesh)) {
         return std::move(*cached);
     }
-    auto result = compileFile(source, stop);
+    auto result = compiler.compile(source, stop);
     if (fingerprint(localCellUpdates(source), stop) != key) {
         throw std::runtime_error("ENC cell changed during preprocessing: " + source.string());
     }
@@ -232,7 +352,8 @@ Chart loadLocalCell(const fs::path& source, const fs::path& meshes, std::stop_to
     return result;
 }
 
-std::vector<Chart> loadLocalArchive(const fs::path& source, const fs::path& meshes, std::stop_token stop) {
+std::vector<Chart> loadLocalArchive(const fs::path& source, ChartCompiler& compiler, std::stop_token stop) {
+    const auto& meshes = compiler.meshes();
     const std::string key = fingerprint({source}, stop);
     const auto group = meshes / ("archive-" + key);
     const CacheLock lock(group.string() + ".lock", stop);
@@ -242,7 +363,7 @@ std::vector<Chart> loadLocalArchive(const fs::path& source, const fs::path& mesh
         std::vector<Chart> result;
         for (std::size_t index = 1; index <= count; ++index) {
             checkStop(stop);
-            auto cached = cachedChart(group / (std::to_string(index) + ".mesh"));
+            auto cached = compiler.read(group / (std::to_string(index) + ".mesh"));
             if (!cached) {
                 break;
             }
@@ -260,7 +381,7 @@ std::vector<Chart> loadLocalArchive(const fs::path& source, const fs::path& mesh
     std::ranges::sort(paths);
     std::vector<Chart> result;
     for (const auto& base : paths) {
-        result.push_back(compileFile(base, stop));
+        result.push_back(compiler.compile(base, stop));
         writeCache(assembled / (std::to_string(result.size()) + ".mesh"), result.back());
     }
     if (result.empty()) {
@@ -332,8 +453,6 @@ void streamCharts(const ChartSources& sources, const std::function<void(Chart)>&
     if (stop.stop_requested()) {
         return;
     }
-    const auto meshes = sources.cacheDirectory / "meshes" / CHART_CACHE_VERSION;
-    fs::create_directories(meshes);
 
     std::size_t failures = 0;
     std::vector<std::string> errors;
@@ -387,6 +506,11 @@ void streamCharts(const ChartSources& sources, const std::function<void(Chart)>&
         attempt([&] { discoverLocal(input, local, stop); });
     }
     const std::size_t total = cells.size() + local.size();
+    std::optional<ChartCompiler> compiler;
+    if (total != 0 && !stop.stop_requested()) {
+        progress(0, total, "Preparing portrayal catalogue");
+        compiler.emplace(sources, stop);
+    }
     std::size_t completed = 0;
     for (const auto& name : cells) {
         if (stop.stop_requested()) {
@@ -394,7 +518,7 @@ void streamCharts(const ChartSources& sources, const std::function<void(Chart)>&
         }
         progress(completed, total, name);
         std::optional<Chart> result;
-        attempt([&] { result = loadNoaa(sources, meshes, name, stop); });
+        attempt([&] { result = loadNoaa(sources, *compiler, name, stop); });
         if (result && !stop.stop_requested()) {
             onChart(std::move(*result));
         }
@@ -407,13 +531,13 @@ void streamCharts(const ChartSources& sources, const std::function<void(Chart)>&
         progress(completed, total, path.filename().string());
         if (path.extension() == ".000") {
             std::optional<Chart> result;
-            attempt([&] { result = loadLocalCell(path, meshes, stop); });
+            attempt([&] { result = loadLocalCell(path, *compiler, stop); });
             if (result && !stop.stop_requested()) {
                 onChart(std::move(*result));
             }
         } else {
             std::vector<Chart> archive;
-            attempt([&] { archive = loadLocalArchive(path, meshes, stop); });
+            attempt([&] { archive = loadLocalArchive(path, *compiler, stop); });
             for (auto& entry : archive) {
                 if (stop.stop_requested()) {
                     return;

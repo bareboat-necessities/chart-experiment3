@@ -6,8 +6,8 @@ Chart Experiment 3 is a C++20 Vulkan chartplotter for NOAA S-57 Electronic Navig
 
 ```sh
 sudo apt update
-sudo apt install build-essential ca-certificates cmake fonts-dejavu-core glslang-tools ninja-build pkg-config \
-  libarchive-dev libcairo2-dev libcurl4-openssl-dev libgdal-dev libgeos-dev libpng-dev \
+sudo apt install build-essential ca-certificates cmake fonts-dejavu-core git glslang-tools ninja-build pkg-config \
+  libarchive-dev libcairo2-dev libcurl4-openssl-dev libgdal-dev libgeos-dev liblua5.4-dev libpng-dev librsvg2-dev \
   libsdl2-dev libssl-dev libvulkan-dev libxml2-dev \
   mesa-vulkan-drivers vulkan-tools zlib1g-dev
 
@@ -18,6 +18,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 The default cell is `US5NYCBG` in New York Lower Bay. Run the plotter from an X11 or Wayland desktop. On a Raspberry Pi, `vulkaninfo --summary` should show the Broadcom V3DV driver. On a PC, use the Vulkan driver for your GPU. See [Mesa’s Raspberry Pi driver documentation](https://docs.mesa3d.org/drivers/v3d.html).
+
+CMake fetches the pinned Experiment 2 source at configure time. For an offline build, use an existing checkout at the revision named in CMakeLists.txt and pass `-DFETCHCONTENT_SOURCE_DIR_EXPERIMENT2=/path/to/chart-experiment2`.
 
 To install the plotter locally, run `cmake --install build --prefix "$HOME/.local"`. Its shaders are compiled into the executable.
 
@@ -73,6 +75,21 @@ For NOAA areas and cells, the viewer requests the [NOAA ENC Viewer's official S-
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 
+The native renderer builds the same C++ portrayal engine as [Experiment 2](https://github.com/bareboat-necessities/chart-experiment2), pinned to its reviewed Chart 1 revision. The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
+
+| Setting | Effect |
+| --- | --- |
+| `--palette day\|dusk\|night` | Select the IHO palette. |
+| `--symbols traditional\|simplified` | Select the buoy and beacon artwork. |
+| `--boundaries symbolized\|plain` | Select the area boundary style. |
+| `--safety-depth M` and `--safety-contour M` | Set the sounding and contour thresholds. |
+| `--shallow-contour M`, `--deep-contour M` and `--depth-shades 2\|4` | Set the depth shading. |
+| `--shallow-pattern on\|off`, `--contour-labels on\|off` and `--data-quality on\|off` | Select chart overlays. |
+| `--shallow-water-dangers on\|off` | Use isolated-danger symbols for hazards in shallow water. |
+| `--date-range YYYY-MM-DD,YYYY-MM-DD` | Show date-dependent features active in the inclusive range. |
+
+For a local symbology fixture, open the IHO [corrected S-57 ECDIS Chart 1 archive](https://iho.int/en/encwg7-2022-0), or select one cell from it. Chart 1 uses its own default safety settings and traditional symbols. Use `--date-range 2014-08-27,2014-08-27` with the display panel and `--shallow-water-dangers on` with the topmarks panel when checking the IHO examples.
+
 Keep `.001`, `.002` and other update files beside their `.000` base cell when importing extracted data. GDAL applies available updates during preprocessing. Select cell IDs from the [NOAA individual ENC list](https://charts.noaa.gov/ENCs/ENCsIndv.shtml) or download a ZIP from the [regional download page](https://charts.noaa.gov/ENCs/ENCs.shtml). NOAA publishes the [ENC User Agreement](https://charts.noaa.gov/ENCs/ENC_Agreement.shtml).
 
 For a Raspberry Pi, start with the cells that cover your area. State and district ZIPs can contain hundreds of cells. Memory usage grows with the total size of the decoded chart meshes.
@@ -87,12 +104,18 @@ Chart sources and prepared data are stored under `$XDG_CACHE_HOME/chartplotter` 
 ./build/chartplotter --cell US1GLBCF --portrayal native --size 1600x1000 --snapshot US1GLBCF.png
 ```
 
+Use `--view WEST,SOUTH,EAST,NORTH` with explicit cells or imports to frame a controlled comparison without the normal fit margin. The snapshot log reports the actual EPSG:3857 framebuffer extent. With mismatched aspect ratios the viewer expands one axis to preserve chart geometry.
+
 Use `xvfb-run -a` on a machine without a desktop. The [NOAA US1 overview renders workflow](.github/workflows/noaa-us1-render.yml) reads NOAA’s individual ENC catalog on each run and renders every listed `US1*` ZIP. Its artifact contains a PNG per cell, a contact sheet, and the source catalog metadata. NOAA’s canceled cells are listed as historical and grouped under `withdrawn/`.
+
+## Compare native and NOAA portrayal
+
+The [native portrayal comparison workflow](.github/workflows/native-portrayal-comparison.yml) renders Boston Outer Harbor, New York Harbor and the Golden Gate from NOAA S-57 cells with Vulkan. It downloads independent images from NOAA's S-52 map service using the same projected extents and dimensions. The artifact includes the two images, each side-by-side comparison, source metadata, and additional native Vulkan renders of IHO Chart 1 fixtures.
+
+The two renderers use different portrayal catalogues. Compare the coverage, features and labels at the common viewport. Colour values, symbol artwork, label placement and feature visibility can differ.
 
 ## How it works
 
-Native light and fog-signal labels use the S-57 color, signal group and period, for example `Fl(1)G 4s` and `Horn(1) 13s`. The viewer draws light and fog signals in separate positions when they share an aid and uses upright antialiased metric sounding digits with smaller tenths.
+Preprocessing reads S-57 features and updates, converts their attributes for the S-101 Lua rules, and batches the resulting areas, lines and atlas symbols into local Web Mercator tiles. A shared texture holds catalogue symbols, proportional chart text and sounding digits. The Vulkan renderer culls tiles against the view, uploads visible geometry as needed and redraws on demand. The mesh cache is keyed by the source data, atlas and portrayal settings.
 
-Preprocessing reads S-57 features with GDAL, projects them to Web Mercator, and converts chart areas, lines and point marks into Vulkan-ready triangles. Spatial tiles keep coordinates local for precision and let the renderer skip geometry outside the current view. Changes to local sources or their numbered updates invalidate the cached meshes. Downloaded NOAA cells use the last prepared edition until you request `--refresh`. On a warm start the prepared triangles can go straight to Vulkan, and the viewer redraws when the view or window changes.
-
-The local day portrayal includes coastlines and harbor structures, channel and regulated area boundaries, metric soundings, named features and berths, bridge clearances, seabed descriptions, navigation aids, light characteristics and sectors, and hazards such as wrecks and rocks. It implements a subset of the S-57 display rules. The plotter follows the NOAA ENC ingestion and cache approach in [Chart Experiment 1](https://github.com/bareboat-necessities/chart-experiment1) and the 2D Vulkan viewer in [Chart Experiment 2](https://github.com/bareboat-necessities/chart-experiment2). Use an approved navigation system for navigation.
+Native views include light characteristics, fog signal marks and encoded fog codes, channel and route line styles, quality overlays and isolated-danger symbols. A cached official NOAA view remains available through the NOAA portrayal mode. Use an approved navigation system for navigation.

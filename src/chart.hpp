@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -55,16 +56,21 @@ inline Point mercator(double longitude, double latitude) {
                 metersPerDegree / radians};
 }
 
-// World coordinates are local to the tile, in projected meters. Offsets are in
-// logical window pixels, with positive Y pointing up in both coordinate systems.
+// World coordinates are local to the tile in projected metres. The offsets
+// point up along Y and use logical pixels at the symbol's reference size.
 struct Vertex {
     float x{};
     float y{};
     float offsetX{};
     float offsetY{};
     std::uint32_t rgba{};
+    float u{-1}; // -1 for a solid vertex, otherwise normalized atlas coordinates.
+    float v{};
+    // Projected metres per reference pixel. Zero fixes the size in pixels;
+    // a negative value limits the size to reference pixels when zooming in.
+    float offsetScale{};
 };
-static_assert(sizeof(Vertex) == 20);
+static_assert(sizeof(Vertex) == 32);
 
 constexpr std::uint32_t color(unsigned r, unsigned g, unsigned b, unsigned a = 255) {
     return (a << 24U) | (b << 16U) | (g << 8U) | r;
@@ -80,12 +86,20 @@ struct Tile {
     std::vector<Vertex> vertices;
 };
 
+struct SymbolAtlas {
+    std::vector<std::uint8_t> rgba;
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::uint32_t background{color(147, 174, 187)};
+};
+
 struct Chart {
     std::string name;
     Bounds bounds;
     std::uint32_t compilationScale{}; // Denominator, when present in the ENC.
     std::uint32_t usageBand{};
     std::vector<Tile> tiles;
+    std::shared_ptr<const SymbolAtlas> atlas{};
 };
 
 struct View {
