@@ -1,0 +1,428 @@
+#include "charts.hpp"
+#include "navigation.hpp"
+#include "renderer.hpp"
+
+#include <SDL.h>
+
+#include <charconv>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <numbers>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+
+namespace {
+
+using chart::Navigation;
+using chart::Point;
+
+struct Options {
+    chart::ChartSources sources;
+    int width{1280};
+    int height{800};
+    int frames{};
+    bool prepareOnly{};
+    bool help{};
+};
+
+constexpr std::string_view usage =
+    "NOAA ENC Chartplotter\n"
+    "Usage: chartplotter [--cell CELL]... [--cache-dir DIR] [--refresh | --offline]\n"
+    "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N]\n"
+    "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
+    "\n"
+    "Without chart inputs, opens NOAA cell US5NYCBG (New York Lower Bay).\n"
+    "Repeat --cell to select multiple NOAA cells. --refresh downloads their latest ZIPs.\n"
+    "--offline uses downloaded charts and local inputs without network access.\n"
+    "--prepare-only builds the cache without opening a window.\n"
+    "Drag to pan, scroll or pinch to zoom, Home to fit, F11 for fullscreen and Esc to exit.\n";
+
+int integer(std::string_view input, std::string_view option, int minimum, int maximum) {
+    int result{};
+    const auto parsed = std::from_chars(input.data(), input.data() + input.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != input.data() + input.size() ||
+        result < minimum || result > maximum) {
+        throw std::invalid_argument("Invalid value for " + std::string(option));
+    }
+    return result;
+}
+
+Options parse(int argc, char** argv) {
+    Options options;
+    bool positional = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view argument = argv[i];
+        auto next = [&]() -> std::string_view {
+            if (i + 1 == argc) {
+                throw std::invalid_argument("Missing value for " + std::string(argument));
+            }
+            return argv[++i];
+        };
+
+        if (positional || !argument.starts_with('-')) {
+            options.sources.localInputs.emplace_back(argument);
+        } else if (argument == "--") {
+            positional = true;
+        } else if (argument == "--help" || argument == "-h") {
+            options.help = true;
+        } else if (argument == "--cache-dir") {
+            options.sources.cacheDirectory = next();
+        } else if (argument == "--cell") {
+            options.sources.noaaCells.emplace_back(next());
+        } else if (argument == "--refresh") {
+            options.sources.refresh = true;
+        } else if (argument == "--offline") {
+            options.sources.offline = true;
+        } else if (argument == "--prepare-only") {
+            options.prepareOnly = true;
+        } else if (argument == "--frames") {
+            options.frames = integer(next(), argument, 1, 100000);
+        } else if (argument == "--size") {
+            const auto value = next();
+            const auto separator = value.find('x');
+            if (separator == std::string_view::npos) {
+                throw std::invalid_argument("Window size must be WIDTHxHEIGHT");
+            }
+            options.width = integer(value.substr(0, separator), argument, 160, 16384);
+            options.height = integer(value.substr(separator + 1), argument, 160, 16384);
+        } else {
+            throw std::invalid_argument("Unknown option " + std::string(argument));
+        }
+    }
+
+    if (options.sources.refresh && options.sources.offline) {
+        throw std::invalid_argument("Choose one of --refresh and --offline");
+    }
+    if (!options.help && options.sources.cacheDirectory.empty()) {
+        options.sources.cacheDirectory = chart::defaultCacheDirectory();
+    }
+    if (options.sources.localInputs.empty() && options.sources.noaaCells.empty()) {
+        options.sources.noaaCells.emplace_back("US5NYCBG");
+    }
+    return options;
+}
+
+struct Sdl {
+    Sdl() {
+        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+        SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+        if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+            throw std::runtime_error(SDL_GetError());
+        }
+    }
+    ~Sdl() { SDL_Quit(); }
+};
+
+Point windowSize(SDL_Window* window) {
+    int width{};
+    int height{};
+    SDL_GetWindowSize(window, &width, &height);
+    return {static_cast<double>(width), static_cast<double>(height)};
+}
+
+struct Finger {
+    SDL_TouchID device;
+    SDL_FingerID id;
+    Point position;
+};
+
+Point midpoint(Point a, Point b) {
+    return {(a.x + b.x) * 0.5, (a.y + b.y) * 0.5};
+}
+
+double distance(Point a, Point b) {
+    return std::hypot(a.x - b.x, a.y - b.y);
+}
+
+class Interaction {
+public:
+    Interaction(SDL_Window* window, chart::Bounds home)
+        : window_(window), home_(home) {
+        navigation_.fit(home_, windowSize(window_));
+    }
+
+    enum class Action { none, redraw, resize, quit };
+
+    Action handle(const SDL_Event& event) {
+        if (event.type == SDL_QUIT) {
+            return Action::quit;
+        }
+        if (event.type == SDL_WINDOWEVENT) {
+            return windowEvent(event.window.event);
+        }
+        if (event.type == SDL_KEYDOWN) {
+            return key(event.key.keysym.sym, event.key.repeat != 0);
+        }
+        if (event.type == SDL_MOUSEBUTTONDOWN && event.button.which != SDL_TOUCH_MOUSEID &&
+            event.button.button == SDL_BUTTON_LEFT && fingers_.empty()) {
+            dragging_ = true;
+            return Action::none;
+        }
+        if (event.type == SDL_MOUSEBUTTONUP && event.button.which != SDL_TOUCH_MOUSEID &&
+            event.button.button == SDL_BUTTON_LEFT) {
+            dragging_ = false;
+            return Action::none;
+        }
+        if (event.type == SDL_MOUSEMOTION && event.motion.which != SDL_TOUCH_MOUSEID &&
+            dragging_ && (event.motion.state & SDL_BUTTON_LMASK)) {
+            navigation_.pan({static_cast<double>(event.motion.xrel), static_cast<double>(event.motion.yrel)});
+            return Action::redraw;
+        }
+        if (event.type == SDL_MOUSEWHEEL && event.wheel.which != SDL_TOUCH_MOUSEID && fingers_.empty()) {
+            int x{};
+            int y{};
+#if SDL_VERSION_ATLEAST(2, 26, 0)
+            x = event.wheel.mouseX;
+            y = event.wheel.mouseY;
+#else
+            SDL_GetMouseState(&x, &y);
+#endif
+            const double sign = event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.0 : 1.0;
+            const double steps = sign * event.wheel.preciseY;
+            if (steps != 0.0) {
+                navigation_.zoom(std::exp2(-steps * 0.25), {static_cast<double>(x), static_cast<double>(y)});
+                return Action::redraw;
+            }
+        }
+        if (event.type == SDL_FINGERDOWN || event.type == SDL_FINGERUP || event.type == SDL_FINGERMOTION) {
+            return touch(event.tfinger);
+        }
+        return Action::none;
+    }
+
+    chart::View view() const { return navigation_.view(); }
+
+private:
+    Action windowEvent(Uint8 event) {
+        switch (event) {
+        case SDL_WINDOWEVENT_CLOSE:
+            return Action::quit;
+        case SDL_WINDOWEVENT_FOCUS_LOST:
+            dragging_ = false;
+            fingers_.clear();
+            return Action::none;
+        case SDL_WINDOWEVENT_SIZE_CHANGED:
+        case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+        case SDL_WINDOWEVENT_RESTORED:
+        case SDL_WINDOWEVENT_MAXIMIZED:
+            navigation_.setViewport(windowSize(window_));
+            return Action::resize;
+        case SDL_WINDOWEVENT_EXPOSED:
+            return Action::redraw;
+        default:
+            return Action::none;
+        }
+    }
+
+    Action key(SDL_Keycode pressed, bool repeat) {
+        const auto viewport = navigation_.viewport();
+        const Point center{viewport.x * 0.5, viewport.y * 0.5};
+        const double step = std::min(viewport.x, viewport.y) * 0.12;
+        switch (pressed) {
+        case SDLK_ESCAPE:
+            return Action::quit;
+        case SDLK_F11:
+            if (repeat) {
+                return Action::none;
+            }
+            if (SDL_SetWindowFullscreen(window_,
+                    SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN_DESKTOP ? 0 :
+                    SDL_WINDOW_FULLSCREEN_DESKTOP) != 0) {
+                std::cerr << "Fullscreen unavailable: " << SDL_GetError() << '\n';
+                return Action::none;
+            }
+            navigation_.setViewport(windowSize(window_));
+            return Action::resize;
+        case SDLK_HOME:
+            navigation_.fit(home_, viewport);
+            break;
+        case SDLK_MINUS:
+        case SDLK_KP_MINUS:
+            navigation_.zoom(std::sqrt(2.0), center);
+            break;
+        case SDLK_EQUALS:
+        case SDLK_PLUS:
+        case SDLK_KP_PLUS:
+            navigation_.zoom(std::numbers::sqrt2 / 2.0, center);
+            break;
+        case SDLK_LEFT:
+            navigation_.pan({step, 0.0});
+            break;
+        case SDLK_RIGHT:
+            navigation_.pan({-step, 0.0});
+            break;
+        case SDLK_UP:
+            navigation_.pan({0.0, step});
+            break;
+        case SDLK_DOWN:
+            navigation_.pan({0.0, -step});
+            break;
+        default:
+            return Action::none;
+        }
+        return Action::redraw;
+    }
+
+    Action touch(const SDL_TouchFingerEvent& event) {
+        if (event.touchId == SDL_MOUSE_TOUCHID || !std::isfinite(event.x) || !std::isfinite(event.y)) {
+            return Action::none;
+        }
+        const auto current = std::ranges::find_if(fingers_, [&](const Finger& finger) {
+            return finger.device == event.touchId && finger.id == event.fingerId;
+        });
+        const auto viewport = navigation_.viewport();
+        const Point position{event.x, event.y};
+        auto pixels = [&](Point normalized) {
+            return Point{normalized.x * viewport.x, normalized.y * viewport.y};
+        };
+        if (event.type == SDL_FINGERDOWN) {
+            dragging_ = false;
+            if (current == fingers_.end()) {
+                fingers_.push_back({event.touchId, event.fingerId, position});
+            }
+            return Action::none;
+        }
+        if (current == fingers_.end()) {
+            return Action::none;
+        }
+        if (event.type == SDL_FINGERUP) {
+            fingers_.erase(current);
+            return Action::none;
+        }
+        if (fingers_.size() == 1) {
+            const auto previous = current->position;
+            current->position = position;
+            navigation_.pan(pixels({position.x - previous.x, position.y - previous.y}));
+            return Action::redraw;
+        }
+
+        if (current >= fingers_.begin() + 2) {
+            current->position = position;
+            return Action::none;
+        }
+        const auto first = pixels(fingers_[0].position);
+        const auto second = pixels(fingers_[1].position);
+        current->position = position;
+        const auto movedFirst = pixels(fingers_[0].position);
+        const auto movedSecond = pixels(fingers_[1].position);
+        const double before = distance(first, second);
+        const double after = distance(movedFirst, movedSecond);
+        constexpr double pinchThreshold = 8.0;
+        const double factor = before > pinchThreshold && after > pinchThreshold ? before / after : 1.0;
+        navigation_.transform(factor, midpoint(first, second), midpoint(movedFirst, movedSecond));
+        return Action::redraw;
+    }
+
+    SDL_Window* window_;
+    chart::Bounds home_;
+    Navigation navigation_;
+    bool dragging_{};
+    std::vector<Finger> fingers_;
+};
+
+void show(const Options& options, const std::vector<chart::Chart>& charts) {
+    const Sdl sdl;
+    using Window = std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)>;
+    Window window(SDL_CreateWindow("NOAA ENC Chartplotter", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                      options.width, options.height, SDL_WINDOW_VULKAN | SDL_WINDOW_ALLOW_HIGHDPI |
+                      SDL_WINDOW_RESIZABLE), SDL_DestroyWindow);
+    if (!window) {
+        throw std::runtime_error(SDL_GetError());
+    }
+    SDL_SetWindowMinimumSize(window.get(), 160, 160);
+    Interaction interaction(window.get(), chart::combinedBounds(charts));
+    chart::Renderer renderer(window.get(), charts);
+    std::cout << "Vulkan device " << renderer.deviceName() << std::endl;
+
+    bool running = true;
+    bool dirty = true;
+    int presented = 0;
+    std::string title;
+    auto handle = [&](const SDL_Event& event) {
+        switch (interaction.handle(event)) {
+        case Interaction::Action::quit:
+            running = false;
+            break;
+        case Interaction::Action::resize:
+            renderer.resize();
+            [[fallthrough]];
+        case Interaction::Action::redraw:
+            dirty = true;
+            break;
+        case Interaction::Action::none:
+            break;
+        }
+    };
+
+    while (running) {
+        SDL_Event event{};
+        // Wait indefinitely while idle. While minimized, wait for window events
+        // even when a redraw is pending.
+        const bool visible = (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED) == 0;
+        if ((!dirty || !visible) && SDL_WaitEvent(&event) != 0) {
+            handle(event);
+        } else if ((!dirty || !visible)) {
+            throw std::runtime_error(SDL_GetError());
+        }
+        while (SDL_PollEvent(&event)) {
+            handle(event);
+        }
+
+        if (!running || !dirty || (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED)) {
+            continue;
+        }
+        const chart::View view = interaction.view();
+        const double groundMeters = view.metersPerPixel / std::cosh(view.center.y * (2.0 * std::numbers::pi) /
+                                                                    chart::worldWidth);
+        std::ostringstream label;
+        label << "NOAA ENC Chartplotter | " << std::setprecision(3) << groundMeters << " m/px";
+        if (title != label.str()) {
+            title = label.str();
+            SDL_SetWindowTitle(window.get(), title.c_str());
+        }
+        if (renderer.draw(view)) {
+            dirty = options.frames != 0;
+            if (options.frames != 0 && ++presented == options.frames) {
+                std::cout << "Presented " << presented << " frame(s)\n";
+                break;
+            }
+        } else {
+            // Out-of-date surfaces can briefly have zero drawable extent.
+            SDL_Delay(16);
+        }
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const auto options = parse(argc, argv);
+        if (options.help) {
+            std::cout << usage;
+            return 0;
+        }
+        const auto charts = chart::loadCharts(options.sources);
+        if (charts.empty()) {
+            throw std::runtime_error("No ENC charts were loaded");
+        }
+        std::size_t batches = 0;
+        std::size_t triangles = 0;
+        for (const auto& entry : charts) {
+            batches += entry.tiles.size();
+            for (const auto& tile : entry.tiles) {
+                triangles += tile.vertices.size() / 3;
+            }
+        }
+        std::cout << "Ready with " << charts.size() << " ENC cell(s), " << batches
+                  << " render batches and " << triangles << " triangles" << std::endl;
+        if (!options.prepareOnly) {
+            show(options, charts);
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "chartplotter: " << error.what() << '\n';
+        return 1;
+    }
+}
