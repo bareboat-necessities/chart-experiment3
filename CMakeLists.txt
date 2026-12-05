@@ -14,7 +14,7 @@ find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
 find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
 pkg_check_modules(CHART_DATA REQUIRED IMPORTED_TARGET
-    gdal>=3.6 geos>=3.10 libcurl libarchive libxml-2.0 cairo libpng)
+    gdal>=3.6 geos>=3.10 libcurl>=7.68 libarchive libxml-2.0 cairo libpng)
 pkg_check_modules(SDL REQUIRED IMPORTED_TARGET sdl2>=2.0.18)
 pkg_check_modules(CATALOGUE REQUIRED IMPORTED_TARGET librsvg-2.0 lua5.4)
 

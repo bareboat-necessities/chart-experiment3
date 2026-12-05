@@ -37,6 +37,7 @@ enum class Portrayal { noaa, native };
 
 struct Options {
     chart::ChartSources sources;
+    chart::RendererOptions rendering;
     std::optional<Portrayal> portrayal;
     std::optional<chart::NoaaArea> view;
     std::filesystem::path snapshot;
@@ -77,7 +78,15 @@ constexpr std::string_view usage =
     "  --symbols traditional|simplified (default traditional)\n"
     "  --boundaries symbolized|plain\n"
     "  --data-quality on|off --shallow-water-dangers on|off\n"
-    "  --date-range YYYY-MM-DD,YYYY-MM-DD\n";
+    "  --date-range YYYY-MM-DD,YYYY-MM-DD\n"
+    "  --label-scale PERCENT    Limit text visibility to closer zooms (0–100, default 100)\n"
+    "  --soundings on|off       Show depth soundings (default on)\n"
+    "\nPerformance options\n"
+    "  --profile                 Report Vulkan timing and allocation statistics on exit\n"
+    "  --msaa 1|2|4              Maximum antialiasing sample count (default 4)\n"
+    "  --gpu-cache-mib MIB       GPU geometry cache target (default 128)\n"
+    "  --download-jobs COUNT     Concurrent NOAA downloads (1–8, default 4)\n"
+    "  --prefetch-nm RADIUS      Nearby download radius (0–500, default 200)\n";
 
 int integer(std::string_view input, std::string_view option, int minimum, int maximum) {
     int result{};
@@ -213,6 +222,22 @@ Options parse(int argc, char** argv) {
             options.sources.portrayal.shallow_water_dangers = selection(nativeValue(), argument);
         } else if (argument == "--date-range") {
             options.sources.portrayal.date_range = dateRange(nativeValue());
+        } else if (argument == "--label-scale") {
+            options.sources.portrayal.labelScale = integer(nativeValue(), argument, 0, 100);
+        } else if (argument == "--soundings") {
+            options.sources.portrayal.showSoundings = selection(nativeValue(), argument);
+        } else if (argument == "--msaa") {
+            const auto samples = integer(next(), argument, 1, 4);
+            if (samples == 3) throw std::invalid_argument("--msaa requires 1, 2 or 4");
+            options.rendering.samples = samples;
+        } else if (argument == "--gpu-cache-mib") {
+            options.rendering.cacheMiB = integer(next(), argument, 8, 2048);
+        } else if (argument == "--profile") {
+            options.rendering.profile = true;
+        } else if (argument == "--download-jobs") {
+            options.sources.downloadJobs = integer(next(), argument, 1, 8);
+        } else if (argument == "--prefetch-nm") {
+            options.sources.prefetchNm = integer(next(), argument, 0, 500);
         } else if (argument == "--refresh") {
             options.sources.refresh = true;
         } else if (argument == "--offline") {
@@ -638,7 +663,7 @@ void show(const Options& options) {
                             saved ? std::optional{saved->view} : std::nullopt);
     std::list<chart::Chart> charts;
     std::vector<chart::Bounds> bounds;
-    chart::Renderer renderer(window.get());
+    chart::Renderer renderer(window.get(), options.rendering);
     std::cout << "Vulkan device " << renderer.deviceName() << std::endl;
     const bool followViewport = !batchMode && options.sources.localInputs.empty() &&
         (!options.sources.offline || cachedCatalog);
@@ -887,6 +912,9 @@ void show(const Options& options) {
             SDL_Delay(16);
         }
     }
+    SDL_HideWindow(window.get());
+    loader.cancel();
+    if (noaa) noaa->cancel();
     rememberView();
     if (!options.snapshot.empty()) {
         throw std::runtime_error("The window closed before the Vulkan snapshot was captured");

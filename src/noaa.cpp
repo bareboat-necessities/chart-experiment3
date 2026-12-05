@@ -66,10 +66,6 @@ std::size_t writeDownload(char* buffer, std::size_t size, std::size_t count, voi
     return written;
 }
 
-int cancelDownload(void* request, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    return static_cast<const std::stop_token*>(request)->stop_requested() ? 1 : 0;
-}
-
 void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_t limit, std::stop_token stop,
                long timeoutSeconds = 300) {
     if (stop.stop_requested()) {
@@ -103,15 +99,35 @@ void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_LIMIT, 512L);
     curl_easy_setopt(transfer.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(transfer.get(), CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(transfer.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(limit));
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEFUNCTION, writeDownload);
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEDATA, &sink);
-    if (stop.stop_possible()) {
-        curl_easy_setopt(transfer.get(), CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(transfer.get(), CURLOPT_XFERINFOFUNCTION, cancelDownload);
-        curl_easy_setopt(transfer.get(), CURLOPT_XFERINFODATA, &stop);
+    // Reuse DNS and HTTPS connections on each download worker. Waking the
+    // multi handle interrupts a stalled transfer when the viewport moves or closes.
+    thread_local const std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> client(
+        curl_multi_init(), curl_multi_cleanup);
+    if (!client || curl_multi_add_handle(client.get(), transfer.get()) != CURLM_OK) {
+        throw std::runtime_error("Cannot start NOAA download");
     }
-    const auto status = curl_easy_perform(transfer.get());
+    const auto detach = [&](CURL* handle) { curl_multi_remove_handle(client.get(), handle); };
+    const std::unique_ptr<CURL, decltype(detach)> active(transfer.get(), detach);
+    const std::stop_callback wake(stop, [handle = client.get()] { curl_multi_wakeup(handle); });
+    int pending{};
+    CURLMcode polled = CURLM_OK;
+    while (!stop.stop_requested()) {
+        polled = curl_multi_perform(client.get(), &pending);
+        if (polled != CURLM_OK || pending == 0) break;
+        polled = curl_multi_poll(client.get(), nullptr, 0, 1000, nullptr);
+        if (polled != CURLM_OK) break;
+    }
+    if (stop.stop_requested()) throw std::runtime_error("NOAA download canceled");
+    if (polled != CURLM_OK) {
+        throw std::runtime_error(std::string("Cannot poll NOAA download: ") + curl_multi_strerror(polled));
+    }
+    int messages{};
+    const auto* result = curl_multi_info_read(client.get(), &messages);
+    const auto status = result && result->msg == CURLMSG_DONE ? result->data.result : CURLE_RECV_ERROR;
     if (status != CURLE_OK) {
         const char* detail = error[0] ? error.data() : curl_easy_strerror(status);
         throw std::runtime_error("Cannot download " + url + ": " + detail);
@@ -165,7 +181,7 @@ fs::path memberPath(archive_entry* entry) {
 
 // Scan all member headers before publication. Unexpected documents returned by
 // HTTP servers and archives carrying another cell leave the previous ZIP intact.
-void validateDownload(const fs::path& zip, const std::string& id) {
+void validateDownload(const fs::path& zip, const std::string& id, std::stop_token stop) {
     const auto reader = openZip(zip);
     const auto expectedFile = id + ".000";
     bool matched = false;
@@ -173,6 +189,7 @@ void validateDownload(const fs::path& zip, const std::string& id) {
     archive_entry* entry = nullptr;
     int status{};
     while ((status = archive_read_next_header(reader.get(), &entry)) == ARCHIVE_OK) {
+        if (stop.stop_requested()) throw std::runtime_error("NOAA download canceled");
         if (++entryCount > maxArchiveEntries) {
             throw std::runtime_error("ENC ZIP contains too many entries");
         }
@@ -220,13 +237,17 @@ fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refre
     const StagedDownload staging(dir.empty() ? fs::path(".") : dir);
     const auto file = staging.file();
     fetchNoaa("https://www.charts.noaa.gov/ENCs/" + id + ".zip", file, maxArchiveBytes, stop);
-    validateDownload(file, id);
+    validateDownload(file, id, stop);
     fs::rename(file, zip);
     return zip;
 }
 
 void downloadNoaaCatalogXml(const fs::path& destination, std::stop_token stop) {
     fetchNoaa("https://www.charts.noaa.gov/ENCs/ENCProdCat_19115.xml", destination, maxCatalogBytes, stop);
+}
+
+void downloadPortrayalBundle(std::string_view url, const fs::path& destination, std::stop_token stop) {
+    fetchNoaa(std::string(url), destination, maxCatalogBytes, stop);
 }
 
 void downloadNoaaDisplayImage(std::string_view query, const fs::path& destination, std::stop_token stop) {

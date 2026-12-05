@@ -9,9 +9,15 @@ struct SDL_Window;
 
 namespace chart {
 
+struct RendererOptions {
+    unsigned samples{4};
+    unsigned cacheMiB{128};
+    bool profile{};
+};
+
 class Renderer {
 public:
-    explicit Renderer(SDL_Window* window);
+    explicit Renderer(SDL_Window* window, RendererOptions options = {});
     ~Renderer();
 
     Renderer(const Renderer&) = delete;

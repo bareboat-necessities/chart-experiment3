@@ -18,6 +18,8 @@ struct ChartSources {
     std::vector<std::filesystem::path> localInputs;
     bool refresh{};
     bool offline{};
+    unsigned downloadJobs{4};
+    unsigned prefetchNm{200};
     std::optional<NoaaArea> area;
     std::optional<unsigned> areaUsageBand;
     NativePortrayalOptions portrayal;
@@ -48,7 +50,17 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-void prefetchNoaaCell(const std::filesystem::path& cacheDirectory, const std::string& cell, std::stop_token stop);
+// Downloads ahead in queue order. A single compiler consumes results in that same order.
+class NoaaDownloads {
+public:
+    NoaaDownloads(const ChartSources& sources, const std::vector<std::string>& cells, std::stop_token stop);
+    ~NoaaDownloads();
+    bool wait(std::size_t index);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // Callbacks run on the calling thread. Successfully prepared cells are offered
 // before any later error is reported. A stop request ends the stream quietly.

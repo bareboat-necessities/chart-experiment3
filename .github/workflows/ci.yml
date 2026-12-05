@@ -123,9 +123,15 @@ jobs:
           timeout 60s xvfb-run -a "$plotter" --offline --portrayal noaa "${view[@]}" 2>&1 | tee "$work_dir/noaa-offline.log"
           grep -Fq 'Using official NOAA ENC Viewer portrayal' "$work_dir/noaa-offline.log"
           grep -Fq 'Presented 4 frame(s)' "$work_dir/noaa-offline.log"
-          timeout 60s xvfb-run -a "$plotter" --offline "${view[@]}" \
+          timeout 60s xvfb-run -a "$plotter" --offline --profile "${view[@]}" \
             --snapshot "$work_dir/native-offline.png" 2>&1 | tee "$work_dir/vulkan-offline.log"
           cmp "$work_dir/native.png" "$work_dir/native-offline.png"
+          grep -Fq 'Profile: frames=' "$work_dir/vulkan-offline.log"
+          timeout 60s xvfb-run -a "$plotter" --offline --profile --msaa 1 --gpu-cache-mib 16 \
+            --label-scale 50 --soundings off --cell US5BOSCD --cache-dir "$cache" --frames 4 \
+            2>&1 | tee "$work_dir/vulkan-reduced.log"
+          grep -Fq 'msaa_peak_mib=0 ' "$work_dir/vulkan-reduced.log"
+          grep -Fq ' and 0 soundings (' "$work_dir/vulkan-reduced.log"
           if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$work_dir/"*.log; then
             exit 1
           fi

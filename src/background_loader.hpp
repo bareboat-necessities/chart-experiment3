@@ -25,6 +25,7 @@ class BackgroundLoader {
 public:
     BackgroundLoader(ChartSources sources, bool followViewport, bool pinStartupCells);
     ~BackgroundLoader() = default;
+    void cancel() { worker_.request_stop(); }
 
     void requestViewport(NoaaViewport viewport);
     std::optional<LoadUpdate> take();
