@@ -253,6 +253,9 @@ struct Frame {
 struct SwapImage {
     VkImage image{};
     VkImageView view{};
+    VkImage multisampleImage{};
+    VkDeviceMemory multisampleMemory{};
+    VkImageView multisampleView{};
     VkFramebuffer framebuffer{};
     VkSemaphore presentReady{};
 };
@@ -303,8 +306,11 @@ private:
     void createDevice();
     void createFrames();
     void createTextureResources();
+    [[nodiscard]] VkSampleCountFlagBits sampleCount(VkFormat format, VkExtent2D extent) const;
     void createPipeline(VkFormat format);
     void createDrawPipeline(VkFormat format, bool rasterOverlay, VkPipeline& output) const;
+    bool createMultisampleImage(SwapImage& entry);
+    void destroyMultisampleImage(SwapImage& entry);
     void destroyImages();
     bool recreateSwapchain(int width, int height);
     void createImages();
@@ -344,6 +350,7 @@ private:
     VkSwapchainKHR swapchain_{};
     VkExtent2D extent_{};
     VkFormat format_{VK_FORMAT_UNDEFINED};
+    VkSampleCountFlagBits samples_{VK_SAMPLE_COUNT_1_BIT};
     bool snapshotSupported_{};
     bool snapshotRequested_{};
     Buffer snapshotBuffer_;
@@ -589,6 +596,24 @@ void Renderer::Impl::createTextureResources() {
     symbolTexture_ = createTexture({1, 1}, white);
 }
 
+VkSampleCountFlagBits Renderer::Impl::sampleCount(VkFormat format, VkExtent2D extent) const {
+    VkImageFormatProperties properties{};
+    const auto result = vkGetPhysicalDeviceImageFormatProperties(
+        physical_, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT, 0, &properties);
+    if (result != VK_SUCCESS || extent.width > properties.maxExtent.width ||
+        extent.height > properties.maxExtent.height) {
+        return VK_SAMPLE_COUNT_1_BIT;
+    }
+    const auto supported = properties.sampleCounts & deviceProperties_.limits.framebufferColorSampleCounts;
+    for (const auto count : {VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT}) {
+        if (supported & count) {
+            return count;
+        }
+    }
+    return VK_SAMPLE_COUNT_1_BIT;
+}
+
 void Renderer::Impl::createPipeline(VkFormat format) {
     vkDestroyPipeline(device_, pipeline_, nullptr);
     vkDestroyPipeline(device_, rasterPipeline_, nullptr);
@@ -599,25 +624,37 @@ void Renderer::Impl::createPipeline(VkFormat format) {
 
     VkAttachmentDescription colorAttachment{};
     colorAttachment.format = format;
-    colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    colorAttachment.samples = samples_;
     colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     colorAttachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    auto resolveAttachment = colorAttachment;
+    resolveAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    resolveAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    const bool multisampled = samples_ != VK_SAMPLE_COUNT_1_BIT;
+    if (multisampled) {
+        // Present and read back the resolved image. The multisample color
+        // attachment is transient and never needs to be stored on its own.
+        colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    }
+    const std::array attachments{colorAttachment, resolveAttachment};
     const VkAttachmentReference colorReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference resolveReference{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorReference;
+    subpass.pResolveAttachments = multisampled ? &resolveReference : nullptr;
     const VkSubpassDependency dependency{
         VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_DEPENDENCY_BY_REGION_BIT};
     auto renderPass = vkInfo<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
-    renderPass.attachmentCount = 1;
-    renderPass.pAttachments = &colorAttachment;
+    renderPass.attachmentCount = multisampled ? 2U : 1U;
+    renderPass.pAttachments = attachments.data();
     renderPass.subpassCount = 1;
     renderPass.pSubpasses = &subpass;
     renderPass.dependencyCount = 1;
@@ -676,7 +713,7 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, bool rasterOverlay, VkP
     raster.lineWidth = 1.0F;
     auto multisample = vkInfo<VkPipelineMultisampleStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
-    multisample.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    multisample.rasterizationSamples = samples_;
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.blendEnable = VK_TRUE;
     attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -709,9 +746,10 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, bool rasterOverlay, VkP
 }
 
 void Renderer::Impl::destroyImages() {
-    for (const auto& image : images_) {
+    for (auto& image : images_) {
         vkDestroySemaphore(device_, image.presentReady, nullptr);
         vkDestroyFramebuffer(device_, image.framebuffer, nullptr);
+        destroyMultisampleImage(image);
         vkDestroyImageView(device_, image.view, nullptr);
     }
     images_.clear();
@@ -777,7 +815,9 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
         return false;
     }
     check(result, "Vulkan swapchain creation");
-    if (surfaceFormat.format != format_) {
+    const auto samples = sampleCount(surfaceFormat.format, extent);
+    if (surfaceFormat.format != format_ || samples != samples_) {
+        samples_ = samples;
         createPipeline(surfaceFormat.format);
         format_ = surfaceFormat.format;
     }
@@ -787,11 +827,91 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
     return true;
 }
 
+bool Renderer::Impl::createMultisampleImage(SwapImage& entry) {
+    const auto available = [](VkResult result, const char* operation) {
+        if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+            return false;
+        }
+        check(result, operation);
+        return true;
+    };
+    auto image = vkInfo<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.format = format_;
+    image.extent = {extent_.width, extent_.height, 1};
+    image.mipLevels = 1;
+    image.arrayLayers = 1;
+    image.samples = samples_;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkImage multisampleImage{};
+    if (!available(vkCreateImage(device_, &image, nullptr, &multisampleImage),
+                   "Vulkan multisample chart image creation")) {
+        return false;
+    }
+    entry.multisampleImage = multisampleImage;
+
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device_, entry.multisampleImage, &requirements);
+    auto type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                                        VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+    if (!type) {
+        type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    }
+    if (!type) {
+        return false;
+    }
+    auto allocation = vkInfo<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    allocation.allocationSize = requirements.size;
+    allocation.memoryTypeIndex = *type;
+    VkDeviceMemory multisampleMemory{};
+    if (!available(vkAllocateMemory(device_, &allocation, nullptr, &multisampleMemory),
+                   "Vulkan multisample chart allocation")) {
+        return false;
+    }
+    entry.multisampleMemory = multisampleMemory;
+    if (!available(vkBindImageMemory(device_, entry.multisampleImage, entry.multisampleMemory, 0),
+                   "Vulkan multisample chart memory binding")) {
+        return false;
+    }
+
+    auto view = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    view.image = entry.multisampleImage;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = format_;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView multisampleView{};
+    if (!available(vkCreateImageView(device_, &view, nullptr, &multisampleView),
+                   "Vulkan multisample chart image view creation")) {
+        return false;
+    }
+    entry.multisampleView = multisampleView;
+    return true;
+}
+
+void Renderer::Impl::destroyMultisampleImage(SwapImage& entry) {
+    vkDestroyImageView(device_, entry.multisampleView, nullptr);
+    vkDestroyImage(device_, entry.multisampleImage, nullptr);
+    vkFreeMemory(device_, entry.multisampleMemory, nullptr);
+    entry.multisampleView = {};
+    entry.multisampleImage = {};
+    entry.multisampleMemory = {};
+}
+
 void Renderer::Impl::createImages() {
     const auto handles = enumerate<VkImage>([&](auto* count, auto* values) {
         return vkGetSwapchainImagesKHR(device_, swapchain_, count, values);
     }, "Vulkan swapchain image query");
     images_.resize(handles.size());
+    if (samples_ != VK_SAMPLE_COUNT_1_BIT &&
+        !std::ranges::all_of(images_, [this](SwapImage& entry) { return createMultisampleImage(entry); })) {
+        for (auto& entry : images_) {
+            destroyMultisampleImage(entry);
+        }
+        samples_ = VK_SAMPLE_COUNT_1_BIT;
+        createPipeline(format_);
+    }
     for (std::size_t index = 0; index < handles.size(); ++index) {
         auto& entry = images_[index];
         entry.image = handles[index];
@@ -801,10 +921,12 @@ void Renderer::Impl::createImages() {
         view.format = format_;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(vkCreateImageView(device_, &view, nullptr, &entry.view), "Vulkan chart image view creation");
+        const bool multisampled = samples_ != VK_SAMPLE_COUNT_1_BIT;
+        const std::array attachments{multisampled ? entry.multisampleView : entry.view, entry.view};
         auto framebuffer = vkInfo<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
         framebuffer.renderPass = renderPass_;
-        framebuffer.attachmentCount = 1;
-        framebuffer.pAttachments = &entry.view;
+        framebuffer.attachmentCount = multisampled ? 2U : 1U;
+        framebuffer.pAttachments = attachments.data();
         framebuffer.width = extent_.width;
         framebuffer.height = extent_.height;
         framebuffer.layers = 1;

@@ -2,11 +2,15 @@
 #include "enc_signals.hpp"
 
 #include EXPERIMENT2_ENC_HEADER
+#include <chart1_instructions.hpp>
 #include <chart1_patterns.hpp>
 #include <portrayal.hpp>
+#include <portrayal_bundle.hpp>
 
+#include <cpl_string.h>
 #include <gdal_priv.h>
 #include <geos_c.h>
+#include <glib.h>
 #include <ogrsf_frmts.h>
 
 #include <algorithm>
@@ -17,6 +21,8 @@
 #include <map>
 #include <numbers>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 
@@ -296,6 +302,354 @@ void addFogLabels(EncScene& scene) {
                         std::make_move_iterator(labels.end()));
 }
 
+struct PlaceLabel {
+    Point anchor;
+    ChartBounds bounds;
+    std::string text;
+    float maxScale;
+    int priority;
+    const FeatureInfo* feature;
+};
+
+struct OriginalPlaceLabel {
+    std::string name;
+    EncPoint point;
+};
+
+struct PlaceLabels {
+    std::vector<PlaceLabel> labels;
+    std::vector<OriginalPlaceLabel> originals;
+};
+
+int placePriority(std::string_view acronym) {
+    if (acronym == "LNDARE") return 0;
+    if (acronym == "LNDRGN" || acronym == "BUAARE") return 1;
+    constexpr std::array namedWaters{"SEAARE", "RIVERS", "LAKARE", "CANALS", "FAIRWY", "DOCARE", "HRBARE"};
+    if (std::ranges::find(namedWaters, acronym) != namedWaters.end()) return 2;
+    return -1;
+}
+
+std::string placeName(const FeatureInfo& feature) {
+    std::string_view source = feature.name;
+    if (source.empty()) {
+        constexpr std::string_view nationalField = "NOBJNM: ";
+        std::string_view fields = feature.attributes;
+        while (!fields.empty()) {
+            const auto end = fields.find('\n');
+            const auto line = fields.substr(0, end);
+            if (line.starts_with(nationalField)) {
+                source = line.substr(nationalField.size());
+                break;
+            }
+            if (end == fields.npos) break;
+            fields.remove_prefix(end + 1);
+        }
+    }
+    // Match the chart glyph atlas's supported length and keep only valid names.
+    constexpr std::size_t limit = 120;
+    if (source.empty() || source.size() > limit || !CPLIsUTF8(source.data(), static_cast<int>(source.size()))) {
+        return {};
+    }
+    std::string result(source);
+    for (auto& byte : result) {
+        if (static_cast<unsigned char>(byte) < ' ' || byte == '\x7f') byte = ' ';
+    }
+    const auto start = result.find_first_not_of(' ');
+    if (start == std::string::npos) return {};
+    return result.substr(start, result.find_last_not_of(' ') - start + 1);
+}
+
+bool insideLabelBounds(const ChartBounds& bounds, Point point) {
+    constexpr float rounding = 0.01F;
+    return point.x >= bounds.min_x - rounding && point.x <= bounds.max_x + rounding &&
+        point.y >= bounds.min_y - rounding && point.y <= bounds.max_y + rounding;
+}
+
+PlaceLabels takePlaceLabels(EncScene& scene, std::stop_token stop) {
+    const auto close = [](GEOSContextHandle_t context) { GEOS_finish_r(context); };
+    const std::unique_ptr<GEOSContextHandle_HS, decltype(close)> geos(GEOS_init_r(), close);
+    if (!geos) throw std::runtime_error("Cannot initialize chart label geometry");
+    const auto destroy = [context = geos.get()](GEOSGeometry* shape) { GEOSGeom_destroy_r(context, shape); };
+    using Geometry = std::unique_ptr<GEOSGeometry, decltype(destroy)>;
+    std::vector<PlaceLabel> candidates;
+    for (const auto& feature : scene.features) {
+        checkStop(stop);
+        const auto priority = placePriority(feature.acronym);
+        if (priority < 0 || feature.geometry.empty()) continue;
+        auto text = placeName(feature);
+        if (text.empty()) continue;
+        const Geometry geometry(GEOSGeomFromWKB_buf_r(geos.get(), feature.geometry.data(), feature.geometry.size()),
+                                destroy);
+        if (!geometry) continue;
+        const auto type = GEOSGeomTypeId_r(geos.get(), geometry.get());
+        const Geometry anchor(type == GEOS_LINESTRING || type == GEOS_MULTILINESTRING
+            ? GEOSInterpolateNormalized_r(geos.get(), geometry.get(), 0.5)
+            : GEOSPointOnSurface_r(geos.get(), geometry.get()), destroy);
+        Point location;
+        if (anchor && GEOSGeomGetX_r(geos.get(), anchor.get(), &location.x) &&
+            GEOSGeomGetY_r(geos.get(), anchor.get(), &location.y) && std::isfinite(location.x) &&
+            std::isfinite(location.y)) {
+            candidates.push_back({location, feature.bounds, std::move(text), feature.max_scale, priority, &feature});
+        }
+    }
+    std::ranges::stable_sort(candidates, [](const PlaceLabel& first, const PlaceLabel& second) {
+        const auto extent = [](const auto& label) {
+            return std::max(label.bounds.max_x - label.bounds.min_x, label.bounds.max_y - label.bounds.min_y);
+        };
+        if (first.priority != second.priority) return first.priority < second.priority;
+        return extent(first) > extent(second);
+    });
+
+    const auto covers = [&](const PlaceLabel& label, Point anchor) {
+        if (!insideLabelBounds(label.bounds, anchor)) return false;
+        const auto& wkb = label.feature->geometry;
+        const Geometry geometry(GEOSGeomFromWKB_buf_r(geos.get(), wkb.data(), wkb.size()), destroy);
+        const Geometry point(GEOSGeom_createPointFromXY_r(geos.get(), anchor.x, anchor.y), destroy);
+        double distance{};
+        return geometry && point && GEOSDistance_r(geos.get(), geometry.get(), point.get(), &distance) &&
+            distance <= 0.01;
+    };
+    std::map<std::string_view, std::vector<const PlaceLabel*>> selected;
+    std::vector<const PlaceLabel*> keep;
+    keep.reserve(candidates.size());
+    for (const auto& label : candidates) {
+        auto& known = selected[label.text];
+        if (std::ranges::any_of(known, [&](const auto* other) {
+            return (other->maxScale == 0 || (label.maxScale > 0 && other->maxScale >= label.maxScale)) &&
+                (covers(*other, label.anchor) || covers(label, other->anchor));
+        })) continue;
+        known.push_back(&label);
+        keep.push_back(&label);
+    }
+
+    const auto replacing = [&](std::string_view text, const EncPoint& point) {
+        const auto found = selected.find(text);
+        return found != selected.end() && std::ranges::any_of(found->second, [&](const auto* candidate) {
+            return covers(*candidate, {point.x, point.y});
+        });
+    };
+    PlaceLabels result;
+    const auto attribute = [](const EncPoint& point, std::string_view key) {
+        return std::ranges::find(point.attributes, key, &std::pair<std::string, std::string>::first);
+    };
+    for (auto& point : scene.points) {
+        checkStop(stop);
+        if (placePriority(point.acronym) >= 0) {
+            const auto name = attribute(point, "OBJNAM");
+            if (name != point.attributes.end() && replacing(name->second, point)) {
+                result.originals.push_back({name->second, point});
+                point.attributes.erase(name);
+            }
+        }
+    }
+    std::erase_if(scene.points, [&](const EncPoint& point) {
+        if (point.acronym != "NEWOBJ" || attribute(point, "S101_TEXT") == point.attributes.end()) return false;
+        const auto instructions = attribute(point, "SYMINS");
+        if (instructions == point.attributes.end() || !instructions->second.starts_with("TX(")) return false;
+        const auto commands = parse_chart1_point_instructions(instructions->second, false);
+        if (commands.size() != 1 || !commands.front().symbol.empty() || !replacing(commands.front().text, point)) {
+            return false;
+        }
+        result.originals.push_back({commands.front().text, point});
+        return true;
+    });
+    result.labels.reserve(keep.size());
+    for (const auto* label : keep) result.labels.push_back(*label);
+    return result;
+}
+
+struct LabelFootprint {
+    Point anchor;
+    // Offsets in portrayal pixels, with Y pointing up like local chart coordinates.
+    Bounds pixels;
+    double maxScale;
+};
+
+class PlaceLayout {
+public:
+    PlaceLayout(std::span<const SymbolInstance> symbols, double scale)
+        : maxScale_(scale), binSize_(std::max(8.0, 96 * scale * metresPerReferencePixel)) {
+        footprints_.reserve(symbols.size());
+        for (const auto& symbol : symbols) {
+            // Map-area texture tiles are chart fills rather than obstacles to text.
+            if (symbol.world_units_per_pixel != 0 || symbol.clip_triangle != SymbolClipTriangle{}) continue;
+            Bounds bounds;
+            const double cos = std::cos(symbol.rotation);
+            const double sin = std::sin(symbol.rotation);
+            for (const double x : {-symbol.anchor_x, symbol.width - symbol.anchor_x}) {
+                for (const double y : {-symbol.anchor_y, symbol.height - symbol.anchor_y}) {
+                    bounds.include({cos * x - sin * y, -sin * x - cos * y});
+                }
+            }
+            insert({{symbol.x, symbol.y}, bounds, symbol.max_scale});
+        }
+    }
+
+    bool available(const LabelFootprint& footprint) const {
+        return !visit(footprint, [&](auto key) {
+            const auto entry = bins_.find(key);
+            return entry != bins_.end() && std::ranges::any_of(entry->second, [&](auto index) {
+                return overlaps(footprint, footprints_[index]);
+            });
+        });
+    }
+
+    void insert(const LabelFootprint& footprint) {
+        const auto index = footprints_.size();
+        footprints_.push_back(footprint);
+        visit(footprint, [&](auto key) {
+            bins_[key].push_back(index);
+            return false;
+        });
+    }
+
+private:
+    template <typename Visit>
+    bool visit(const LabelFootprint& item, Visit callback) const {
+        constexpr double clearance = 1.5;
+        const double mpp = metresPerReferencePixel * (item.maxScale > 0 ? std::min(item.maxScale, maxScale_) : maxScale_);
+        const auto bin = [this](double value) { return static_cast<std::int64_t>(std::floor(value / binSize_)); };
+        const auto west = bin(item.anchor.x + std::min(0.0, item.pixels.west - clearance) * mpp);
+        const auto east = bin(item.anchor.x + std::max(0.0, item.pixels.east + clearance) * mpp);
+        const auto south = bin(item.anchor.y + std::min(0.0, item.pixels.south - clearance) * mpp);
+        const auto north = bin(item.anchor.y + std::max(0.0, item.pixels.north + clearance) * mpp);
+        for (auto y = south; y <= north; ++y) {
+            for (auto x = west; x <= east; ++x) {
+                if (callback(std::pair{x, y})) return true;
+            }
+        }
+        return false;
+    }
+
+    bool overlaps(const LabelFootprint& first, const LabelFootprint& second) const {
+        double near = 0;
+        double far = metresPerReferencePixel * std::min(first.maxScale > 0 ? first.maxScale : maxScale_,
+                                                         second.maxScale > 0 ? second.maxScale : maxScale_);
+        // Each footprint edge is linear in zoom. Intersect the four ranges of
+        // overlap so that a name placed beside a mark cannot cross it later.
+        const auto constrain = [&](double gap, double pixelDelta) {
+            constexpr double clearance = 1.5;
+            const double slope = pixelDelta - clearance;
+            if (slope > 0) far = std::min(far, -gap / slope);
+            else if (slope < 0) near = std::max(near, -gap / slope);
+            else if (gap >= 0) return false;
+            return near < far;
+        };
+        const auto dx = first.anchor.x - second.anchor.x;
+        const auto dy = first.anchor.y - second.anchor.y;
+        return constrain(dx, first.pixels.west - second.pixels.east) &&
+               constrain(-dx, second.pixels.west - first.pixels.east) &&
+               constrain(dy, first.pixels.south - second.pixels.north) &&
+               constrain(-dy, second.pixels.south - first.pixels.north);
+    }
+
+    double maxScale_;
+    double binSize_;
+    std::vector<LabelFootprint> footprints_;
+    std::map<std::pair<std::int64_t, std::int64_t>, std::vector<std::size_t>> bins_;
+};
+
+std::vector<const PlaceLabel*> drawPlaceLabels(std::span<const PlaceLabel> labels, const PortrayalAtlas& atlas,
+                                               double compilationScale, std::vector<SymbolInstance>& symbols,
+                                               std::stop_token stop) {
+    std::vector<const PlaceLabel*> unplaced;
+    if (labels.empty()) return unplaced;
+    const double maxScale = std::clamp(compilationScale, 1000.0, 250'000'000.0) * 4;
+    PlaceLayout layout(symbols, maxScale);
+    constexpr float fontScale = 0.9F;
+    const auto& metrics = chart1_font_metrics();
+    const auto baseline = (metrics.ascent_mm - metrics.descent_mm) * portrayal_pixels_per_mm * fontScale / 2;
+    for (const auto& label : labels) {
+        checkStop(stop);
+        float width = 0;
+        std::vector<std::pair<const AtlasSymbol*, float>> glyphs;
+        Bounds bounds;
+        const auto end = label.text.data() + label.text.size();
+        for (auto cursor = label.text.data(); cursor < end; cursor = g_utf8_next_char(cursor)) {
+            auto code = g_utf8_get_char(cursor);
+            if (g_unichar_isspace(code)) code = U' ';
+            if (!chart1_glyph_supported(code)) code = U'?';
+            const auto& glyph = atlas.symbols.at(chart1_glyph_name(code, false));
+            if (code != U' ') {
+                glyphs.emplace_back(&glyph, width);
+                const double left = width - glyph.anchor_x * fontScale;
+                const double top = glyph.anchor_y * fontScale - baseline;
+                bounds.include({left, top});
+                bounds.include({left + glyph.width * fontScale, top - glyph.height * fontScale});
+            }
+            width += glyph.advance * fontScale;
+        }
+        if (glyphs.empty()) {
+            unplaced.push_back(&label);
+            continue;
+        }
+        bounds.west -= width / 2;
+        bounds.east -= width / 2;
+        const double x = width / 2 + 10;
+        const double y = bounds.north - bounds.south + 4;
+        const std::array offsets{Point{0, 0}, Point{0, y}, Point{0, -y}, Point{x, 0}, Point{-x, 0},
+                                 Point{x, y}, Point{-x, y}, Point{x, -y}, Point{-x, -y},
+                                 Point{0, 2 * y}, Point{0, -2 * y}, Point{0, 3 * y}, Point{0, -3 * y}};
+        double cutoff = label.maxScale > 0 ? std::min<double>(label.maxScale, maxScale) : maxScale;
+        std::optional<Point> chosen;
+        for (; cutoff >= 100 && !chosen; cutoff *= 0.7) {
+            for (const auto offset : offsets) {
+                const LabelFootprint footprint{label.anchor,
+                    {bounds.west + offset.x, bounds.south + offset.y,
+                     bounds.east + offset.x, bounds.north + offset.y}, cutoff};
+                if (!layout.available(footprint)) continue;
+                layout.insert(footprint);
+                chosen = offset;
+                break;
+            }
+            if (chosen) break;
+        }
+        if (!chosen) {
+            unplaced.push_back(&label);
+            continue;
+        }
+        for (const auto& [glyph, advance] : glyphs) {
+            symbols.push_back({static_cast<float>(label.anchor.x), static_cast<float>(label.anchor.y),
+                glyph->width * fontScale, glyph->height * fontScale,
+                glyph->anchor_x * fontScale + width / 2 - advance - static_cast<float>(chosen->x),
+                glyph->anchor_y * fontScale - baseline + static_cast<float>(chosen->y),
+                glyph->u0, glyph->v0, glyph->u1, glyph->v1, 0, static_cast<float>(cutoff)});
+        }
+    }
+    return unplaced;
+}
+
+bool restorePlaceLabels(EncScene& scene, std::span<OriginalPlaceLabel> originals,
+                        std::span<const PlaceLabel* const> unplaced) {
+    bool restored = false;
+    for (auto& original : originals) {
+        const auto& point = original.point;
+        if (!std::ranges::any_of(unplaced, [&](const auto* label) {
+            return label->text == original.name && insideLabelBounds(label->bounds, {point.x, point.y});
+        })) continue;
+
+        if (point.acronym == "NEWOBJ") {
+            scene.points.push_back(std::move(original.point));
+            original.name.clear();
+            restored = true;
+            continue;
+        }
+        const auto stripped = std::ranges::find_if(scene.points, [&](const auto& candidate) {
+            return candidate.acronym == point.acronym && candidate.x == point.x && candidate.y == point.y &&
+                candidate.attributes.size() + 1 == point.attributes.size() &&
+                std::ranges::equal(candidate.attributes, point.attributes | std::views::filter([](const auto& entry) {
+                    return entry.first != "OBJNAM";
+                }));
+        });
+        if (stripped != scene.points.end()) {
+            stripped->attributes = std::move(original.point.attributes);
+            original.name.clear();
+            restored = true;
+        }
+    }
+    return restored;
+}
+
 } // namespace
 
 struct CatalogueCompiler::Impl {
@@ -332,11 +686,26 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
     EncCellLayout layout;
     auto scene = read_enc(base, &layout, &patterns, settings);
     checkStop(stop);
+    PlaceLabels places;
     if (!settings.chart_one) {
+        places = takePlaceLabels(scene, stop);
         addFogLabels(scene);
     }
     std::vector<SymbolInstance> symbols;
-    const auto stats = portray(scene, impl_->engine, symbols, settings, settings.chart_one);
+    const auto geometrySize = scene.triangles.size();
+    auto stats = portray(scene, impl_->engine, symbols, settings, settings.chart_one);
+    auto unplaced = drawPlaceLabels(places.labels, impl_->engine, scene.compilation_scale, symbols, stop);
+    while (!unplaced.empty() && restorePlaceLabels(scene, places.originals, unplaced)) {
+        // Each retry retires at least one replacement candidate and restores
+        // the source name. Already restored captions remain ordinary obstacles.
+        std::erase_if(places.labels, [&](const auto& label) {
+            return std::ranges::find(unplaced, &label) != unplaced.end();
+        });
+        scene.triangles.resize(geometrySize);
+        symbols.clear();
+        stats = portray(scene, impl_->engine, symbols, settings, settings.chart_one);
+        unplaced = drawPlaceLabels(places.labels, impl_->engine, scene.compilation_scale, symbols, stop);
+    }
     if (!layout.origin) {
         throw std::runtime_error("The catalogue compiler did not establish an ENC projection");
     }

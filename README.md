@@ -75,7 +75,7 @@ For NOAA areas and cells, the viewer requests the [NOAA ENC Viewer's official S-
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 
-The native renderer builds the same C++ portrayal engine as [Experiment 2](https://github.com/bareboat-necessities/chart-experiment2), pinned to its reviewed Chart 1 revision. The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
+The native renderer builds the [Experiment 2 portrayal engine at revision `44f01f5`](https://github.com/bareboat-necessities/chart-experiment2/commit/44f01f5552b4ec7fd7ea12f00d711e21e00a0eeb). The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
 
 | Setting | Effect |
 | --- | --- |
@@ -112,7 +112,7 @@ Use `xvfb-run -a` on a machine without a desktop. The [NOAA US1 overview renders
 
 The [native portrayal comparison workflow](https://github.com/bareboat-necessities/chart-experiment3/actions/workflows/native-portrayal-comparison.yml) rerenders the three views after each push to `main` and refreshes the images here after the render checks pass. Each comparison frames the same area at the same resolution, with Experiment 3's Vulkan render on the left and NOAA's S-52 ENC Viewer image on the right. The [source manifest](https://github.com/bareboat-necessities/chart-experiment3/blob/chart-comparisons/manifest.json) records the view extents, data sources, and code revision. Workflow artifacts also include both original images and IHO Chart 1 snapshots.
 
-Colour values, symbol artwork, label placement and feature visibility can differ between the two portrayal catalogues.
+Colour values, light-circle dimensions, symbol artwork and label placement can differ between the two portrayal catalogues.
 
 ### Boston Outer Harbor
 
@@ -130,4 +130,4 @@ Colour values, symbol artwork, label placement and feature visibility can differ
 
 Preprocessing reads S-57 features and updates, converts their attributes for the S-101 Lua rules, and batches the resulting areas, lines and atlas symbols into local Web Mercator tiles. A shared texture holds catalogue symbols, proportional chart text and sounding digits. The Vulkan renderer culls tiles against the view, uploads visible geometry as needed and redraws on demand. The mesh cache is keyed by the source data, atlas and portrayal settings.
 
-Native views include light characteristics, fog signal marks and encoded fog codes, channel and route line styles, quality overlays and isolated-danger symbols. A cached official NOAA view remains available through the NOAA portrayal mode. Use an approved navigation system for navigation.
+Native views include encoded island and waterway names, light characteristics, fog signal marks and codes, channel and route line styles, quality overlays and isolated-danger symbols. Vulkan multisampling smooths light circles and other narrow geometry on supported devices. A cached official NOAA view remains available through the NOAA portrayal mode. Use an approved navigation system for navigation.

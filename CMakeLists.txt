@@ -17,7 +17,7 @@ pkg_check_modules(CATALOGUE REQUIRED IMPORTED_TARGET librsvg-2.0 lua5.4)
 
 # Compile the Chart 1-tested portrayal engine directly from its reviewed revision.
 # Experiment 3 owns the Web Mercator tiles, cache, settings and Vulkan renderer.
-set(PORTRAYAL_REVISION c9dd465a799be7c22ab9e205cc62d679c067f93c)
+set(PORTRAYAL_REVISION 44f01f5552b4ec7fd7ea12f00d711e21e00a0eeb)
 FetchContent_Declare(experiment2
     GIT_REPOSITORY https://github.com/bareboat-necessities/chart-experiment2.git
     GIT_TAG "${PORTRAYAL_REVISION}"
