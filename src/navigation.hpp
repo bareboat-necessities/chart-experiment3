@@ -8,7 +8,7 @@ namespace chart {
 
 class Navigation {
 public:
-    void fit(Bounds bounds, Point viewport);
+    void fit(Bounds bounds, Point viewport, double viewportFraction = 0.88);
     void setViewport(Point viewport);
     void pan(Point pixels);
     void zoom(double factor, Point anchor);

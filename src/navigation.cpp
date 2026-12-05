@@ -7,15 +7,15 @@ void Navigation::setViewport(Point viewport) {
     constrain();
 }
 
-void Navigation::fit(Bounds bounds, Point viewport) {
+void Navigation::fit(Bounds bounds, Point viewport, double viewportFraction) {
     setViewport(viewport);
     view_.center = bounds.center();
-    const double usableWidth = std::max(1.0, viewport_.x * 0.88);
-    const double usableHeight = std::max(1.0, viewport_.y * 0.88);
+    const double usableWidth = std::max(1.0, viewport_.x * viewportFraction);
+    const double usableHeight = std::max(1.0, viewport_.y * viewportFraction);
     view_.metersPerPixel = std::max({
         (bounds.east - bounds.west) / usableWidth,
         (bounds.north - bounds.south) / usableHeight,
-        0.25
+        viewportFraction == 1.0 ? 0.025 : 0.25
     });
     constrain();
 }

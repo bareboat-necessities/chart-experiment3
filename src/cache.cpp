@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 #include <system_error>
 #include <type_traits>
@@ -17,7 +18,7 @@ namespace {
 namespace fs = std::filesystem;
 
 // Advance the little-endian format signature whenever this layout changes.
-constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '1'};
+constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'};
 constexpr std::size_t maxCacheBytes = 512ULL * 1024 * 1024;
 constexpr std::size_t maxNameBytes = 1024;
 constexpr std::size_t maxTiles = 250'000;
@@ -171,6 +172,27 @@ bool validTile(const TileHeader& tile) {
            tile.vertexCount > 0 && tile.vertexCount % 3 == 0;
 }
 
+bool validVertices(std::span<const Vertex> vertices) {
+    const auto validVertex = [](const Vertex& vertex) {
+        if (!std::isfinite(vertex.x) || !std::isfinite(vertex.y) || !std::isfinite(vertex.offsetX) ||
+            !std::isfinite(vertex.offsetY) || !std::isfinite(vertex.offsetScale)) {
+            return false;
+        }
+        return (vertex.u == -1 && vertex.v == 0) ||
+               (vertex.u >= 0 && vertex.u <= 1 && vertex.v >= 0 && vertex.v <= 1);
+    };
+    for (std::size_t index = 0; index < vertices.size(); index += 3) {
+        const auto triangle = vertices.subspan(index, 3);
+        const bool textured = triangle.front().u >= 0;
+        if (!std::ranges::all_of(triangle, [&](const Vertex& vertex) {
+                return (vertex.u >= 0) == textured && validVertex(vertex);
+            })) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 Chart readCache(const fs::path& path) {
@@ -202,6 +224,9 @@ Chart readCache(const fs::path& path) {
         geometry.maxMetersPerPixel = tile.maxMetersPerPixel;
         geometry.vertices.resize(static_cast<std::size_t>(tile.vertexCount));
         reader.read(geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex));
+        if (!validVertices(geometry.vertices)) {
+            throw std::runtime_error("Invalid ENC render cache vertices");
+        }
     }
     reader.finish();
     return result;
@@ -225,7 +250,8 @@ void writeCache(const fs::path& path, const Chart& chart) {
     for (const auto& geometry : chart.tiles) {
         const TileHeader tile{geometry.origin, geometry.bounds, geometry.vertices.size(),
                               geometry.order, geometry.maxMetersPerPixel};
-        if (!validTile(tile) || tile.vertexCount > maxCacheBytes / sizeof(Vertex)) {
+        if (!validTile(tile) || tile.vertexCount > maxCacheBytes / sizeof(Vertex) ||
+            !validVertices(geometry.vertices)) {
             throw std::runtime_error("Cannot cache invalid ENC tile");
         }
         writer.write(tile);

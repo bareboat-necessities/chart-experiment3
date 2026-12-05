@@ -2,6 +2,7 @@
 
 #include <ogr_feature.h>
 
+#include <array>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -31,7 +32,7 @@ void requireEqual(std::string_view expected, std::string_view actual) {
 void lights() {
     OGRFeatureDefn definition("LIGHTS");
     defineFields(definition, {{"LITCHR", OFTInteger}, {"COLOUR", OFTStringList},
-                              {"SIGGRP", OFTString}, {"SIGPER", OFTReal}, {"VALNMR", OFTReal},
+                              {"SIGGRP", OFTString}, {"SIGPER", OFTReal}, {"HEIGHT", OFTReal}, {"VALNMR", OFTReal},
                               {"CATLIT", OFTStringList}, {"STATUS", OFTIntegerList}});
     OGRFeature light(&definition);
     const char* green[]{"4", nullptr};
@@ -65,10 +66,11 @@ void lights() {
     light.SetField("LITCHR", 12);
     light.SetField("SIGGRP", "(AA)");
     light.SetField("SIGPER", 6.25);
+    light.SetField("HEIGHT", 12.5);
     light.SetField("VALNMR", 7.0);
     int occasional[]{2};
     light.SetField(light.GetFieldIndex("STATUS"), 1, occasional);
-    requireEqual("Mo(AA)WR 6.25s 7M (occas)", chart::encLightCode(light));
+    requireEqual("Mo(AA)WR 6.25s 12.5m 7M (occas)", chart::encLightCode(light));
 
     light.SetField("COLOUR", green);
     light.SetField("LITCHR", 1);
@@ -76,6 +78,9 @@ void lights() {
     light.SetFieldNull(light.GetFieldIndex("SIGPER"));
     light.SetFieldNull(light.GetFieldIndex("VALNMR"));
     light.SetFieldNull(light.GetFieldIndex("STATUS"));
+    light.SetField("HEIGHT", 0.0);
+    requireEqual("F G 0m", chart::encLightCode(light));
+    light.SetField("HEIGHT", -3.0);
     requireEqual("F G", chart::encLightCode(light));
 
     const char* invalidColors[]{"0", "15", "4grey", nullptr};
@@ -115,12 +120,29 @@ void fogSignals() {
     requireEqual("Fog Sig (man)", chart::encFogSignalCode(fog));
 }
 
+void serializedFogSignals() {
+    using Field = std::pair<std::string, std::string>;
+    requireEqual("", chart::encFogSignalCode(std::span<const Field>{}));
+    const std::array<Field, 4> fog{{
+        {"CATFOG", " 10 "}, {"SIGGRP", " (2) "}, {"SIGPER", " 20.0 "}, {"SIGGEN", "(1:3)"}
+    }};
+    requireEqual("Horn(2) 20s (man)", chart::encFogSignalCode(fog));
+    const std::array<Field, 3> morse{{{"CATFOG", "3"}, {"SIGGRP", " (N) "}, {"SIGPER", "60"}}};
+    requireEqual("Siren Mo(N) 60s", chart::encFogSignalCode(morse));
+    const std::array<Field, 4> invalid{{
+        {"CATFOG", "42"}, {"SIGGRP", "(2+)"},
+        {"SIGPER", "Infinity"}, {"SIGGEN", "3bad"}
+    }};
+    requireEqual("", chart::encFogSignalCode(invalid));
+}
+
 } // namespace
 
 int main() {
     try {
         lights();
         fogSignals();
+        serializedFogSignals();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

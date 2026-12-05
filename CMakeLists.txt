@@ -3,6 +3,7 @@ project(chart-experiment3 VERSION 0.1.0 LANGUAGES CXX)
 
 include(CTest)
 include(GNUInstallDirs)
+include(FetchContent)
 find_package(PkgConfig REQUIRED)
 find_package(Vulkan REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
@@ -12,6 +13,17 @@ find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
 pkg_check_modules(CHART_DATA REQUIRED IMPORTED_TARGET
     gdal>=3.6 geos>=3.10 libcurl libarchive libxml-2.0 cairo libpng)
 pkg_check_modules(SDL REQUIRED IMPORTED_TARGET sdl2>=2.0.18)
+pkg_check_modules(CATALOGUE REQUIRED IMPORTED_TARGET librsvg-2.0 lua5.4)
+
+# Compile the Chart 1-tested portrayal engine directly from its reviewed revision.
+# Experiment 3 owns the Web Mercator tiles, cache, settings and Vulkan renderer.
+set(PORTRAYAL_REVISION c9dd465a799be7c22ab9e205cc62d679c067f93c)
+FetchContent_Declare(experiment2
+    GIT_REPOSITORY https://github.com/bareboat-necessities/chart-experiment2.git
+    GIT_TAG "${PORTRAYAL_REVISION}"
+    SOURCE_SUBDIR cmake/portrayal-source-only)
+FetchContent_MakeAvailable(experiment2)
+set(PORTRAYAL_SOURCE "${experiment2_SOURCE_DIR}/src")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,13 +49,21 @@ foreach(SHADER chart.vert chart.frag raster.vert raster.frag)
 endforeach()
 
 add_library(chart-data STATIC
+    "${PORTRAYAL_SOURCE}/enc.cpp" "${PORTRAYAL_SOURCE}/safety_edges.cpp"
+    "${PORTRAYAL_SOURCE}/point_portrayal.cpp" "${PORTRAYAL_SOURCE}/portrayal.cpp"
+    "${PORTRAYAL_SOURCE}/chart1_patterns.cpp" "${PORTRAYAL_SOURCE}/chart1_instructions.cpp"
+    "${PORTRAYAL_SOURCE}/palette.cpp" "${PORTRAYAL_SOURCE}/portrayal_dates.cpp"
+    "${PORTRAYAL_SOURCE}/download.cpp" "${PORTRAYAL_SOURCE}/feature_info.cpp"
+    src/catalogue.cpp
     src/cache.cpp src/enc.cpp src/enc_signals.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
     src/navigation.cpp src/charts.cpp src/png_snapshot.cpp)
-target_include_directories(chart-data PUBLIC src)
-target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
+target_include_directories(chart-data PUBLIC src "${PORTRAYAL_SOURCE}")
+set_source_files_properties(src/catalogue.cpp PROPERTIES COMPILE_DEFINITIONS
+    "EXPERIMENT2_ENC_HEADER=\"${PORTRAYAL_SOURCE}/enc.hpp\"")
+target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA PkgConfig::CATALOGUE OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
 
 # Bump the mesh generation when the stored format, projection or portrayal changes.
-set(CACHE_VERSION "s57-portrayal-3")
+set(CACHE_VERSION "s57-catalogue-1-${PORTRAYAL_REVISION}")
 target_compile_definitions(chart-data PRIVATE "CHART_CACHE_VERSION=\"${CACHE_VERSION}\"")
 
 add_executable(chartplotter

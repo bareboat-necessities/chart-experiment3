@@ -6,14 +6,18 @@
 #include "png_snapshot.hpp"
 #include "renderer.hpp"
 
+#include <portrayal_dates.hpp>
+
 #include <SDL.h>
 #include <SDL_vulkan.h>
 
 #include <charconv>
+#include <cmath>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -32,6 +36,7 @@ enum class Portrayal { automatic, noaa, native };
 struct Options {
     chart::ChartSources sources;
     Portrayal portrayal{Portrayal::automatic};
+    std::optional<chart::NoaaArea> view;
     std::filesystem::path snapshot;
     int width{1280};
     int height{800};
@@ -45,19 +50,29 @@ constexpr std::string_view usage =
     "NOAA ENC Chartplotter\n"
     "Usage: chartplotter [--area WEST,SOUTH,EAST,NORTH] [--cell CELL]...\n"
     "                    [--cache-dir DIR] [--refresh | --offline] [--portrayal noaa|native]\n"
+    "                    [--view WEST,SOUTH,EAST,NORTH] [--catalogue FILE]\n"
     "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N] [--snapshot FILE.png]\n"
     "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
     "\n"
     "Without chart inputs, opens NOAA cell US5NYCBG (New York Lower Bay).\n"
     "--area selects overlapping NOAA cells from longitude/latitude bounds in degrees.\n"
+    "--view frames longitude/latitude bounds without adding a margin or selecting cells.\n"
     "Charts are downloaded and prepared in the background, then shown as they become ready.\n"
     "Repeat --cell to select multiple NOAA cells. --refresh downloads their latest ZIPs.\n"
     "NOAA inputs use the official ENC Viewer portrayal when available.\n"
     "--portrayal native draws directly from the prepared vector meshes.\n"
+    "--catalogue uses a local copy of the pinned IHO portrayal ZIP.\n"
     "--offline uses downloaded charts and local inputs without network access.\n"
     "--prepare-only builds the cache without opening a window.\n"
     "--snapshot writes a PNG of the rendered Vulkan frame after chart preparation and exits.\n"
-    "Drag to pan, scroll or pinch to zoom, Home to fit, F11 for fullscreen and Esc to exit.\n";
+    "Drag to pan, scroll or pinch to zoom, Home to fit, F11 for fullscreen and Esc to exit.\n"
+    "\nNative portrayal options\n"
+    "  --palette day|dusk|night\n"
+    "  --safety-depth M --safety-contour M --shallow-contour M --deep-contour M\n"
+    "  --depth-shades 2|4 --shallow-pattern on|off --contour-labels on|off\n"
+    "  --symbols traditional|simplified --boundaries symbolized|plain\n"
+    "  --data-quality on|off --shallow-water-dangers on|off\n"
+    "  --date-range YYYY-MM-DD,YYYY-MM-DD\n";
 
 int integer(std::string_view input, std::string_view option, int minimum, int maximum) {
     int result{};
@@ -69,16 +84,72 @@ int integer(std::string_view input, std::string_view option, int minimum, int ma
     return result;
 }
 
+double depth(std::string_view input, std::string_view option) {
+    double result{};
+    const auto parsed = std::from_chars(input.data(), input.data() + input.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != input.data() + input.size() ||
+        !std::isfinite(result) || result < 0 || result > 100000000.0) {
+        throw std::invalid_argument(std::string(option) + " requires a depth between 0 and 100000000 metres");
+    }
+    return result == 0.0 ? 0.0 : result;
+}
+
+bool selection(std::string_view input, std::string_view option, std::string_view enabled = "on",
+               std::string_view disabled = "off") {
+    if (input == enabled) {
+        return true;
+    }
+    if (input == disabled) {
+        return false;
+    }
+    throw std::invalid_argument(std::string(option) + " requires " + std::string(enabled) + " or " +
+                                std::string(disabled));
+}
+
+chart::PortrayalDateRange dateRange(std::string_view input) {
+    if (input.size() == 21 && input[10] == ',') {
+        const auto first = chart::parse_portrayal_date(input.substr(0, 10));
+        const auto last = chart::parse_portrayal_date(input.substr(11, 10));
+        if (first && last && *first <= *last) {
+            return {*first, *last};
+        }
+    }
+    throw std::invalid_argument("--date-range requires YYYY-MM-DD,YYYY-MM-DD in chronological order");
+}
+
+chart::ChartPalette palette(std::string_view name) {
+    if (name == "day") return chart::ChartPalette::day;
+    if (name == "dusk") return chart::ChartPalette::dusk;
+    if (name == "night") return chart::ChartPalette::night;
+    throw std::invalid_argument("--palette requires day, dusk or night");
+}
+
 Options parse(int argc, char** argv) {
     Options options;
     bool positional = false;
+    bool nativeOptions = false;
     for (int i = 1; i < argc; ++i) {
-        const std::string_view argument = argv[i];
+        const std::string_view input = argv[i];
+        const auto separator = !positional && input.starts_with("--") ? input.find('=') : std::string_view::npos;
+        const auto argument = input.substr(0, separator);
+        bool usedInlineValue = false;
         auto next = [&]() -> std::string_view {
-            if (i + 1 == argc) {
+            if (separator != std::string_view::npos) {
+                usedInlineValue = true;
+                const auto value = input.substr(separator + 1);
+                if (value.empty()) {
+                    throw std::invalid_argument("Missing value for " + std::string(argument));
+                }
+                return value;
+            }
+            if (i + 1 == argc || std::string_view(argv[i + 1]).starts_with("--")) {
                 throw std::invalid_argument("Missing value for " + std::string(argument));
             }
             return argv[++i];
+        };
+        auto nativeValue = [&] {
+            nativeOptions = true;
+            return next();
         };
 
         if (positional || !argument.starts_with('-')) {
@@ -91,11 +162,17 @@ Options parse(int argc, char** argv) {
             options.sources.cacheDirectory = next();
         } else if (argument == "--cell") {
             options.sources.noaaCells.emplace_back(next());
-        } else if (argument == "--area" || argument.starts_with("--area=")) {
-            const auto area = argument == "--area" ? next() : argument.substr(7);
-            options.sources.area = chart::parseNoaaArea(area);
-        } else if (argument == "--portrayal" || argument.starts_with("--portrayal=")) {
-            const auto value = argument == "--portrayal" ? next() : argument.substr(12);
+        } else if (argument == "--area") {
+            options.sources.area = chart::parseNoaaArea(next());
+        } else if (argument == "--view") {
+            const auto extent = next();
+            try {
+                options.view = chart::parseNoaaArea(extent);
+            } catch (const std::invalid_argument&) {
+                throw std::invalid_argument("--view requires valid WEST,SOUTH,EAST,NORTH bounds in degrees");
+            }
+        } else if (argument == "--portrayal") {
+            const auto value = next();
             if (value == "noaa") {
                 options.portrayal = Portrayal::noaa;
             } else if (value == "native") {
@@ -103,6 +180,34 @@ Options parse(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--portrayal requires noaa or native");
             }
+        } else if (argument == "--catalogue") {
+            options.sources.catalogue = nativeValue();
+        } else if (argument == "--palette") {
+            options.sources.portrayal.palette = palette(nativeValue());
+        } else if (argument == "--safety-depth") {
+            options.sources.portrayal.safety_depth = depth(nativeValue(), argument);
+        } else if (argument == "--safety-contour") {
+            options.sources.portrayal.safety_contour = depth(nativeValue(), argument);
+        } else if (argument == "--shallow-contour") {
+            options.sources.portrayal.shallow_contour = depth(nativeValue(), argument);
+        } else if (argument == "--deep-contour") {
+            options.sources.portrayal.deep_contour = depth(nativeValue(), argument);
+        } else if (argument == "--depth-shades") {
+            options.sources.portrayal.two_shades = selection(nativeValue(), argument, "2", "4");
+        } else if (argument == "--shallow-pattern") {
+            options.sources.portrayal.shallow_pattern = selection(nativeValue(), argument);
+        } else if (argument == "--contour-labels") {
+            options.sources.portrayal.show_contour_labels = selection(nativeValue(), argument);
+        } else if (argument == "--symbols") {
+            options.sources.portrayal.simplified_symbols = selection(nativeValue(), argument, "simplified", "traditional");
+        } else if (argument == "--boundaries") {
+            options.sources.portrayal.plain_boundaries = selection(nativeValue(), argument, "plain", "symbolized");
+        } else if (argument == "--data-quality") {
+            options.sources.portrayal.data_quality = selection(nativeValue(), argument);
+        } else if (argument == "--shallow-water-dangers") {
+            options.sources.portrayal.shallow_water_dangers = selection(nativeValue(), argument);
+        } else if (argument == "--date-range") {
+            options.sources.portrayal.date_range = dateRange(nativeValue());
         } else if (argument == "--refresh") {
             options.sources.refresh = true;
         } else if (argument == "--offline") {
@@ -111,8 +216,8 @@ Options parse(int argc, char** argv) {
             options.prepareOnly = true;
         } else if (argument == "--frames") {
             options.frames = integer(next(), argument, 1, 100000);
-        } else if (argument == "--snapshot" || argument.starts_with("--snapshot=")) {
-            options.snapshot = argument == "--snapshot" ? next() : argument.substr(11);
+        } else if (argument == "--snapshot") {
+            options.snapshot = next();
             if (options.snapshot.empty()) {
                 throw std::invalid_argument("--snapshot requires an output path");
             }
@@ -128,6 +233,9 @@ Options parse(int argc, char** argv) {
         } else {
             throw std::invalid_argument("Unknown option " + std::string(argument));
         }
+        if (separator != std::string_view::npos && !usedInlineValue) {
+            throw std::invalid_argument(std::string(argument) + " does not take a value");
+        }
     }
 
     if (options.sources.refresh && options.sources.offline) {
@@ -136,6 +244,13 @@ Options parse(int argc, char** argv) {
     if (options.prepareOnly && !options.snapshot.empty()) {
         throw std::invalid_argument("--snapshot cannot be used with --prepare-only");
     }
+    if (nativeOptions) {
+        if (options.portrayal == Portrayal::noaa) {
+            throw std::invalid_argument("Native portrayal settings require --portrayal native");
+        }
+        options.portrayal = Portrayal::native;
+    }
+    options.sources.allowBasicPortrayal = options.portrayal != Portrayal::native;
     if (!options.help && options.sources.cacheDirectory.empty()) {
         options.sources.cacheDirectory = chart::defaultCacheDirectory();
     }
@@ -179,9 +294,9 @@ double distance(Point a, Point b) {
 
 class Interaction {
 public:
-    Interaction(SDL_Window* window, chart::Bounds home)
-        : window_(window), home_(home) {
-        navigation_.fit(home_, windowSize(window_));
+    Interaction(SDL_Window* window, chart::Bounds home, bool exactView, bool fixedSnapshot)
+        : window_(window), home_(home), exactView_(exactView), fixedSnapshot_(fixedSnapshot) {
+        fitHome(windowSize(window_));
     }
 
     enum class Action { none, redraw, resize, navigate, quit };
@@ -189,7 +304,7 @@ public:
     void setHome(chart::Bounds home, bool fit) {
         home_ = home;
         if (fit) {
-            navigation_.fit(home_, windowSize(window_));
+            fitHome(windowSize(window_));
         }
     }
 
@@ -243,6 +358,14 @@ public:
     chart::View view() const { return navigation_.view(); }
 
 private:
+    void fitHome(Point viewport) {
+        if (exactView_) {
+            navigation_.fit(home_, viewport, 1.0);
+        } else {
+            navigation_.fit(home_, viewport);
+        }
+    }
+
     Action windowEvent(Uint8 event) {
         switch (event) {
         case SDL_WINDOWEVENT_CLOSE:
@@ -255,7 +378,11 @@ private:
         case SDL_WINDOWEVENT_DISPLAY_CHANGED:
         case SDL_WINDOWEVENT_RESTORED:
         case SDL_WINDOWEVENT_MAXIMIZED:
-            navigation_.setViewport(windowSize(window_));
+            if (fixedSnapshot_) {
+                fitHome(windowSize(window_));
+            } else {
+                navigation_.setViewport(windowSize(window_));
+            }
             return Action::resize;
         case SDL_WINDOWEVENT_EXPOSED:
             return Action::redraw;
@@ -284,7 +411,7 @@ private:
             navigation_.setViewport(windowSize(window_));
             return Action::resize;
         case SDLK_HOME:
-            navigation_.fit(home_, viewport);
+            fitHome(viewport);
             break;
         case SDLK_MINUS:
         case SDLK_KP_MINUS:
@@ -366,6 +493,8 @@ private:
     SDL_Window* window_;
     chart::Bounds home_;
     Navigation navigation_;
+    bool exactView_{};
+    bool fixedSnapshot_{};
     bool dragging_{};
     std::vector<Finger> fingers_;
 };
@@ -438,7 +567,9 @@ void show(const Options& options) {
         throw std::runtime_error(SDL_GetError());
     }
     SDL_SetWindowMinimumSize(window.get(), 160, 160);
-    Interaction interaction(window.get(), initialBounds(options.sources.area));
+    const auto& requestedView = options.view ? options.view : options.sources.area;
+    Interaction interaction(window.get(), initialBounds(requestedView), options.view.has_value(),
+                            options.view.has_value() && !options.snapshot.empty());
     std::deque<chart::Chart> charts;
     std::vector<chart::Bounds> bounds;
     chart::Renderer renderer(window.get());
@@ -517,7 +648,7 @@ void show(const Options& options) {
                 bounds.push_back(entry.bounds);
                 renderer.addChart(charts.emplace_back(std::move(entry)));
             }
-            if (!options.sources.area && !update->charts.empty()) {
+            if (!requestedView && !update->charts.empty()) {
                 interaction.setHome(chart::combinedBounds(bounds), firstCharts || !moved);
             }
             if (update->progress) {
@@ -544,7 +675,7 @@ void show(const Options& options) {
             continue;
         }
         const chart::View view = interaction.view();
-        if (noaa && (options.sources.area || !charts.empty())) {
+        if (noaa && (requestedView || !charts.empty())) {
             int drawableWidth{}, drawableHeight{};
             SDL_Vulkan_GetDrawableSize(window.get(), &drawableWidth, &drawableHeight);
             if (drawableWidth > 0 && drawableHeight > 0) {
@@ -603,6 +734,9 @@ void show(const Options& options) {
         const bool batchFrame = finished && !rasterPending && batchMode;
         const bool capturing = batchFrame && presented + 1 == targetFrames && !options.snapshot.empty();
         if (capturing) {
+            if (options.portrayal == Portrayal::noaa && !official) {
+                throw std::runtime_error("Official NOAA portrayal is unavailable for the requested snapshot");
+            }
             renderer.requestSnapshot();
         }
         if (renderer.draw(view)) {
@@ -616,6 +750,13 @@ void show(const Options& options) {
                     chart::writePngSnapshot(options.snapshot, *snapshot);
                     std::cout << "Saved Vulkan snapshot " << options.snapshot << " ("
                               << snapshot->width << 'x' << snapshot->height << ")\n";
+                    if (options.view) {
+                        const auto extent = rasterViewport(view, windowSize(window.get()), snapshot->width,
+                                                           snapshot->height).bounds;
+                        std::cout << std::setprecision(std::numeric_limits<double>::max_digits10)
+                                  << "Snapshot EPSG:3857 extent " << extent.west << ',' << extent.south
+                                  << ',' << extent.east << ',' << extent.north << '\n';
+                    }
                 }
                 if (options.frames != 0) {
                     std::cout << "Presented " << presented << " frame(s)\n";
@@ -646,7 +787,13 @@ void prepare(const Options& options) {
     if (options.portrayal == Portrayal::noaa) {
         Navigation navigation;
         const Point size{static_cast<double>(options.width), static_cast<double>(options.height)};
-        navigation.fit(options.sources.area ? initialBounds(options.sources.area) : chart::combinedBounds(bounds), size);
+        const auto& requestedView = options.view ? options.view : options.sources.area;
+        const auto initial = requestedView ? initialBounds(requestedView) : chart::combinedBounds(bounds);
+        if (options.view) {
+            navigation.fit(initial, size, 1.0);
+        } else {
+            navigation.fit(initial, size);
+        }
         const auto [extent, width, height] = rasterViewport(navigation.view(), size, options.width, options.height);
         if (!chart::loadNoaaRaster(extent, width, height, options.sources.cacheDirectory, options.sources.offline,
                                   options.sources.refresh)) {
