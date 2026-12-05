@@ -1,5 +1,6 @@
 #include "cache.hpp"
 #include "navigation.hpp"
+#include "noaa_catalog.hpp"
 
 #include <array>
 #include <cmath>
@@ -47,10 +48,39 @@ void testNavigation() {
                                        chart::worldWidth * 0.5 - 10.0, 50.0}, 0, 0, {}};
     const chart::Chart west{"west", {-chart::worldWidth * 0.5 + 10.0, -50.0,
                                        -chart::worldWidth * 0.5 + 100.0, 50.0}, 0, 0, {}};
-    const auto bounds = chart::combinedBounds({east, west});
+    const std::array cellBounds{east.bounds, west.bounds};
+    const auto bounds = chart::combinedBounds(cellBounds);
     expect(close(bounds.east - bounds.west, 200.0), "Initial extent crossed the long way around the world");
     navigation.fit(bounds, {500, 200});
     expect(close(std::abs(navigation.view().center.x), chart::worldWidth * 0.5), "Wrong dateline center");
+}
+
+void testNoaaArea(const fs::path& root) {
+    const auto wrapped = chart::parseNoaaArea("170,51,-170,55");
+    expect(wrapped.west == 170 && wrapped.east == -170, "Area parsing lost the dateline");
+    for (const auto* invalid : {"-71,42,42", "-71,42,-70,42", "181,40,-70,42", "-71,42,-70,43,7"}) {
+        bool rejected = false;
+        try {
+            (void)chart::parseNoaaArea(invalid);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        expect(rejected, "Accepted malformed NOAA chart area");
+    }
+
+    fs::create_directories(root / "noaa");
+    {
+        std::ofstream catalog(root / "noaa" / "catalog-v1.txt");
+        catalog << "NOAA-ENC-COVERAGE-1 5\n"
+                << "US5TESTA 175 53 178 54\n"
+                << "US2TESTA 173 51 181 55\n"
+                << "US5TESTA -179 52 -176 54\n"
+                << "US5TESTB -175 52 -171 54\n"
+                << "US5TESTC -155 51 -150 55\n";
+    }
+    const auto cells = chart::noaaCellsForArea(wrapped, root, false, true);
+    expect(cells == std::vector<std::string>{"US2TESTA", "US5TESTA", "US5TESTB"},
+        "Area selection missed dateline coverage, duplicate removal, or chart ordering");
 }
 
 void testCache(const fs::path& path) {
@@ -108,6 +138,7 @@ int main() {
     try {
         testNavigation();
         testCache(fs::path(temp) / "cache.mesh");
+        testNoaaArea(fs::path(temp));
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;

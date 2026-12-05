@@ -24,6 +24,12 @@ namespace {
 using Color = std::uint32_t;
 using Feature = std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)>;
 
+void checkStop(const std::stop_token& stop) {
+    if (stop.stop_requested()) {
+        throw std::runtime_error("ENC preprocessing canceled");
+    }
+}
+
 constexpr Color outside = color(218, 226, 226);
 constexpr Color covered = color(231, 237, 236);
 constexpr Color landFill = color(235, 217, 153);
@@ -177,7 +183,7 @@ struct GeosDeleter {
 };
 using Shape = std::unique_ptr<GEOSGeometry, GeosDeleter>;
 
-Point referenceCoordinates(GDALDataset& dataset) {
+Point referenceCoordinates(GDALDataset& dataset, const std::stop_token& stop) {
     for (int index = -1; index < dataset.GetLayerCount(); ++index) {
         auto* layer = index == -1 ? dataset.GetLayerByName("M_COVR") : dataset.GetLayer(index);
         if (!layer || (index >= 0 && !renderedLayer(layer->GetName()) &&
@@ -187,6 +193,7 @@ Point referenceCoordinates(GDALDataset& dataset) {
         layer->ResetReading();
         for (Feature feature(layer->GetNextFeature(), OGRFeature::DestroyFeature); feature;
              feature.reset(layer->GetNextFeature())) {
+            checkStop(stop);
             const auto* geometry = feature->GetGeometryRef();
             if (!geometry || geometry->IsEmpty() ||
                 (index == -1 && number(*feature, "CATCOV").value_or(1) != 1)) {
@@ -219,8 +226,8 @@ constexpr std::array<double, 7> defaultScales{20'000, 3'000'000, 700'000, 180'00
 
 class MeshBuilder {
 public:
-    MeshBuilder(Chart chart, Point reference)
-        : chart_(std::move(chart)), longitude_(reference.x),
+    MeshBuilder(Chart chart, Point reference, std::stop_token stop)
+        : chart_(std::move(chart)), stop_(std::move(stop)), longitude_(reference.x),
           projectedPixel_(0.00028 / std::cos(std::clamp(reference.y, -maximumLatitude, maximumLatitude) *
                                           (std::numbers::pi / 180.0))),
           nativePixel_(projectedPixel_ *
@@ -243,6 +250,7 @@ public:
     }
 
     Chart finish() {
+        checkStop(stop_);
         if (coverage_) {
             if (excluded_) {
                 auto difference = shape(GEOSDifference_r(geos_.handle, coverage_.get(), excluded_.get()));
@@ -256,6 +264,7 @@ public:
         drawSoundings();
         chart_.tiles.reserve(tiles_.size());
         for (auto& [key, tile] : tiles_) {
+            checkStop(stop_);
             chart_.bounds.merge(tile.bounds);
             chart_.tiles.push_back(std::move(tile));
         }
@@ -479,6 +488,9 @@ private:
             }
         } else if (type == GEOS_MULTIPOLYGON || type == GEOS_GEOMETRYCOLLECTION) {
             for (int index = 0, count = GEOSGetNumGeometries_r(ctx, geometry); index < count; ++index) {
+                if (index % 1024 == 0) {
+                    checkStop(stop_);
+                }
                 addTriangles(GEOSGetGeometryN_r(ctx, geometry, index), pass, color, cutoff);
             }
         }
@@ -556,6 +568,7 @@ private:
         static constexpr std::array<double, 5> factors{1.6, 0.8, 0.4, 0.2, 0.1};
         std::array<std::set<std::pair<int, int>>, factors.size()> occupied;
         for (const auto& sounding : soundings_) {
+            checkStop(stop_);
             float cutoff = zoomLimit(std::min(sounding.scaleLimit, nativePixel_ * 0.05));
             bool placed = false;
             for (std::size_t index = 0; index < factors.size(); ++index) {
@@ -777,6 +790,7 @@ private:
     }
 
     Chart chart_;
+    std::stop_token stop_;
     GeosContext geos_;
     const double longitude_;
     const double projectedPixel_;
@@ -791,7 +805,8 @@ private:
 
 } // namespace
 
-Chart compileEnc(const std::filesystem::path& baseCell) {
+Chart compileEnc(const std::filesystem::path& baseCell, std::stop_token stop) {
+    checkStop(stop);
     static const bool registered = [] { GDALAllRegister(); return true; }();
     (void)registered;
     const char* const drivers[] = {"S57", nullptr};
@@ -817,7 +832,7 @@ Chart compileEnc(const std::filesystem::path& baseCell) {
             }
         }
     }
-    MeshBuilder builder(std::move(chart), referenceCoordinates(*dataset));
+    MeshBuilder builder(std::move(chart), referenceCoordinates(*dataset, stop), stop);
     for (int index = 0; index < dataset->GetLayerCount(); ++index) {
         auto* layer = dataset->GetLayer(index);
         if (!layer) {
@@ -830,6 +845,7 @@ Chart compileEnc(const std::filesystem::path& baseCell) {
         layer->ResetReading();
         for (Feature feature(layer->GetNextFeature(), OGRFeature::DestroyFeature); feature;
              feature.reset(layer->GetNextFeature())) {
+            checkStop(stop);
             builder.read(name, *feature);
         }
     }

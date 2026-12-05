@@ -1,3 +1,4 @@
+#include "background_loader.hpp"
 #include "charts.hpp"
 #include "navigation.hpp"
 #include "renderer.hpp"
@@ -5,13 +6,16 @@
 #include <SDL.h>
 
 #include <charconv>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -30,11 +34,14 @@ struct Options {
 
 constexpr std::string_view usage =
     "NOAA ENC Chartplotter\n"
-    "Usage: chartplotter [--cell CELL]... [--cache-dir DIR] [--refresh | --offline]\n"
+    "Usage: chartplotter [--area WEST,SOUTH,EAST,NORTH] [--cell CELL]...\n"
+    "                    [--cache-dir DIR] [--refresh | --offline]\n"
     "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N]\n"
     "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
     "\n"
     "Without chart inputs, opens NOAA cell US5NYCBG (New York Lower Bay).\n"
+    "--area selects overlapping NOAA cells from longitude/latitude bounds in degrees.\n"
+    "Charts are downloaded and prepared in the background, then shown as they become ready.\n"
     "Repeat --cell to select multiple NOAA cells. --refresh downloads their latest ZIPs.\n"
     "--offline uses downloaded charts and local inputs without network access.\n"
     "--prepare-only builds the cache without opening a window.\n"
@@ -72,6 +79,9 @@ Options parse(int argc, char** argv) {
             options.sources.cacheDirectory = next();
         } else if (argument == "--cell") {
             options.sources.noaaCells.emplace_back(next());
+        } else if (argument == "--area" || argument.starts_with("--area=")) {
+            const auto area = argument == "--area" ? next() : argument.substr(7);
+            options.sources.area = chart::parseNoaaArea(area);
         } else if (argument == "--refresh") {
             options.sources.refresh = true;
         } else if (argument == "--offline") {
@@ -100,7 +110,7 @@ Options parse(int argc, char** argv) {
     if (!options.help && options.sources.cacheDirectory.empty()) {
         options.sources.cacheDirectory = chart::defaultCacheDirectory();
     }
-    if (options.sources.localInputs.empty() && options.sources.noaaCells.empty()) {
+    if (options.sources.localInputs.empty() && options.sources.noaaCells.empty() && !options.sources.area) {
         options.sources.noaaCells.emplace_back("US5NYCBG");
     }
     return options;
@@ -145,7 +155,14 @@ public:
         navigation_.fit(home_, windowSize(window_));
     }
 
-    enum class Action { none, redraw, resize, quit };
+    enum class Action { none, redraw, resize, navigate, quit };
+
+    void setHome(chart::Bounds home, bool fit) {
+        home_ = home;
+        if (fit) {
+            navigation_.fit(home_, windowSize(window_));
+        }
+    }
 
     Action handle(const SDL_Event& event) {
         if (event.type == SDL_QUIT) {
@@ -170,7 +187,7 @@ public:
         if (event.type == SDL_MOUSEMOTION && event.motion.which != SDL_TOUCH_MOUSEID &&
             dragging_ && (event.motion.state & SDL_BUTTON_LMASK)) {
             navigation_.pan({static_cast<double>(event.motion.xrel), static_cast<double>(event.motion.yrel)});
-            return Action::redraw;
+            return Action::navigate;
         }
         if (event.type == SDL_MOUSEWHEEL && event.wheel.which != SDL_TOUCH_MOUSEID && fingers_.empty()) {
             int x{};
@@ -185,7 +202,7 @@ public:
             const double steps = sign * event.wheel.preciseY;
             if (steps != 0.0) {
                 navigation_.zoom(std::exp2(-steps * 0.25), {static_cast<double>(x), static_cast<double>(y)});
-                return Action::redraw;
+                return Action::navigate;
             }
         }
         if (event.type == SDL_FINGERDOWN || event.type == SDL_FINGERUP || event.type == SDL_FINGERMOTION) {
@@ -264,7 +281,7 @@ private:
         default:
             return Action::none;
         }
-        return Action::redraw;
+        return Action::navigate;
     }
 
     Action touch(const SDL_TouchFingerEvent& event) {
@@ -297,7 +314,7 @@ private:
             const auto previous = current->position;
             current->position = position;
             navigation_.pan(pixels({position.x - previous.x, position.y - previous.y}));
-            return Action::redraw;
+            return Action::navigate;
         }
 
         if (current >= fingers_.begin() + 2) {
@@ -314,7 +331,7 @@ private:
         constexpr double pinchThreshold = 8.0;
         const double factor = before > pinchThreshold && after > pinchThreshold ? before / after : 1.0;
         navigation_.transform(factor, midpoint(first, second), midpoint(movedFirst, movedSecond));
-        return Action::redraw;
+        return Action::navigate;
     }
 
     SDL_Window* window_;
@@ -324,7 +341,39 @@ private:
     std::vector<Finger> fingers_;
 };
 
-void show(const Options& options, const std::vector<chart::Chart>& charts) {
+struct ChartStats {
+    std::size_t cells{};
+    std::size_t batches{};
+    std::size_t triangles{};
+
+    void add(const chart::Chart& entry) {
+        ++cells;
+        batches += entry.tiles.size();
+        for (const auto& tile : entry.tiles) {
+            triangles += tile.vertices.size() / 3;
+        }
+    }
+
+    void print() const {
+        std::cout << "Ready with " << cells << " ENC cell(s), " << batches
+                  << " render batches and " << triangles << " triangles" << std::endl;
+    }
+};
+
+chart::Bounds initialBounds(const std::optional<chart::NoaaArea>& area) {
+    if (area) {
+        const auto lower = chart::mercator(area->west, area->south);
+        auto upper = chart::mercator(area->east, area->north);
+        if (upper.x < lower.x) {
+            upper.x += chart::worldWidth;
+        }
+        return {lower.x, lower.y, upper.x, upper.y};
+    }
+    constexpr double halfWorld = chart::worldWidth * 0.5;
+    return {-halfWorld, -halfWorld, halfWorld, halfWorld};
+}
+
+void show(const Options& options) {
     const Sdl sdl;
     int width = options.width;
     int height = options.height;
@@ -341,12 +390,20 @@ void show(const Options& options, const std::vector<chart::Chart>& charts) {
         throw std::runtime_error(SDL_GetError());
     }
     SDL_SetWindowMinimumSize(window.get(), 160, 160);
-    Interaction interaction(window.get(), chart::combinedBounds(charts));
-    chart::Renderer renderer(window.get(), charts);
+    Interaction interaction(window.get(), initialBounds(options.sources.area));
+    std::deque<chart::Chart> charts;
+    std::vector<chart::Bounds> bounds;
+    chart::Renderer renderer(window.get());
     std::cout << "Vulkan device " << renderer.deviceName() << std::endl;
+    chart::BackgroundLoader loader(options.sources);
 
     bool running = true;
     bool dirty = true;
+    bool moved = false;
+    bool finished = false;
+    ChartStats stats;
+    chart::LoadProgress progress;
+    std::string error;
     int presented = 0;
     std::string title;
     auto handle = [&](const SDL_Event& event) {
@@ -356,6 +413,10 @@ void show(const Options& options, const std::vector<chart::Chart>& charts) {
             break;
         case Interaction::Action::resize:
             renderer.resize();
+            dirty = true;
+            break;
+        case Interaction::Action::navigate:
+            moved = true;
             [[fallthrough]];
         case Interaction::Action::redraw:
             dirty = true;
@@ -367,19 +428,57 @@ void show(const Options& options, const std::vector<chart::Chart>& charts) {
 
     while (running) {
         SDL_Event event{};
-        // Wait indefinitely while idle. While minimized, wait for window events
-        // even when a redraw is pending.
+        // The worker wakes this loop when a chart or progress update is ready.
         const bool visible = (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED) == 0;
-        if ((!dirty || !visible) && SDL_WaitEvent(&event) != 0) {
-            handle(event);
-        } else if ((!dirty || !visible)) {
-            throw std::runtime_error(SDL_GetError());
+        if (!dirty || !visible) {
+            if (!finished) {
+                if (SDL_WaitEventTimeout(&event, 250)) {
+                    handle(event);
+                }
+            } else if (SDL_WaitEvent(&event)) {
+                handle(event);
+            } else {
+                throw std::runtime_error(SDL_GetError());
+            }
         }
         while (SDL_PollEvent(&event)) {
             handle(event);
         }
+        if (!running) {
+            break;
+        }
+        if (auto update = loader.take()) {
+            dirty = true;
+            const bool firstCharts = charts.empty();
+            for (auto& entry : update->charts) {
+                stats.add(entry);
+                bounds.push_back(entry.bounds);
+                renderer.addChart(charts.emplace_back(std::move(entry)));
+            }
+            if (!options.sources.area && !update->charts.empty()) {
+                interaction.setHome(chart::combinedBounds(bounds), firstCharts || !moved);
+            }
+            if (update->progress) {
+                progress = std::move(*update->progress);
+            }
+            if (update->finished) {
+                finished = true;
+                error = std::move(update->error);
+                if (stats.cells != 0) {
+                    stats.print();
+                } else if (error.empty()) {
+                    error = "No ENC charts were loaded";
+                }
+                if (!error.empty()) {
+                    if (options.frames != 0) {
+                        throw std::runtime_error(error);
+                    }
+                    std::cerr << "chartplotter: " << error << '\n';
+                }
+            }
+        }
 
-        if (!running || !dirty || (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED)) {
+        if (!dirty || (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED)) {
             continue;
         }
         const chart::View view = interaction.view();
@@ -387,13 +486,21 @@ void show(const Options& options, const std::vector<chart::Chart>& charts) {
                                                                     chart::worldWidth);
         std::ostringstream label;
         label << "NOAA ENC Chartplotter | " << std::setprecision(3) << groundMeters << " m/px";
+        if (!finished) {
+            label << " | " << (progress.label.empty() ? "Preparing charts" : progress.label);
+            if (progress.total != 0) {
+                label << " (" << progress.completed << '/' << progress.total << " complete)";
+            }
+        } else if (!error.empty()) {
+            label << (charts.empty() ? " | Chart loading failed" : " | Some charts could not be loaded");
+        }
         if (title != label.str()) {
             title = label.str();
             SDL_SetWindowTitle(window.get(), title.c_str());
         }
         if (renderer.draw(view)) {
-            dirty = options.frames != 0;
-            if (options.frames != 0 && ++presented == options.frames) {
+            dirty = finished && options.frames != 0;
+            if (dirty && ++presented == options.frames) {
                 std::cout << "Presented " << presented << " frame(s)\n";
                 break;
             }
@@ -413,22 +520,15 @@ int main(int argc, char** argv) {
             std::cout << usage;
             return 0;
         }
-        const auto charts = chart::loadCharts(options.sources);
-        if (charts.empty()) {
-            throw std::runtime_error("No ENC charts were loaded");
-        }
-        std::size_t batches = 0;
-        std::size_t triangles = 0;
-        for (const auto& entry : charts) {
-            batches += entry.tiles.size();
-            for (const auto& tile : entry.tiles) {
-                triangles += tile.vertices.size() / 3;
+        if (options.prepareOnly) {
+            ChartStats stats;
+            chart::streamCharts(options.sources, [&](chart::Chart entry) { stats.add(entry); });
+            if (stats.cells == 0) {
+                throw std::runtime_error("No ENC charts were loaded");
             }
-        }
-        std::cout << "Ready with " << charts.size() << " ENC cell(s), " << batches
-                  << " render batches and " << triangles << " triangles" << std::endl;
-        if (!options.prepareOnly) {
-            show(options, charts);
+            stats.print();
+        } else {
+            show(options);
         }
     } catch (const std::exception& error) {
         std::cerr << "chartplotter: " << error.what() << '\n';

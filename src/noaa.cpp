@@ -21,6 +21,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr std::uint64_t maxArchiveBytes = 1ULL << 30;
+constexpr std::uint64_t maxCatalogBytes = 128ULL << 20;
 constexpr std::uint64_t maxExpandedBytes = 3 * maxArchiveBytes;
 constexpr std::size_t maxArchiveEntries = 100'000;
 
@@ -51,12 +52,13 @@ private:
 
 struct DownloadSink {
     std::FILE* file;
+    std::uint64_t limit;
     std::uint64_t bytes{};
 };
 
 std::size_t writeDownload(char* buffer, std::size_t size, std::size_t count, void* user) {
     auto& sink = *static_cast<DownloadSink*>(user);
-    if (size == 0 || count > (maxArchiveBytes - sink.bytes) / size) {
+    if (size == 0 || count > (sink.limit - sink.bytes) / size) {
         return 0;
     }
     const auto written = std::fwrite(buffer, 1, size * count, sink.file);
@@ -64,23 +66,29 @@ std::size_t writeDownload(char* buffer, std::size_t size, std::size_t count, voi
     return written;
 }
 
-void fetchCell(const std::string& id, const fs::path& destination) {
+int cancelDownload(void* request, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    return static_cast<const std::stop_token*>(request)->stop_requested() ? 1 : 0;
+}
+
+void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_t limit, std::stop_token stop) {
+    if (stop.stop_requested()) {
+        throw std::runtime_error("NOAA download canceled");
+    }
     static const auto curlStatus = curl_global_init(CURL_GLOBAL_DEFAULT);
     if (curlStatus != CURLE_OK) {
         throw std::runtime_error("Cannot initialize libcurl");
     }
     const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> transfer(curl_easy_init(), curl_easy_cleanup);
     if (!transfer) {
-        throw std::runtime_error("Cannot allocate NOAA ENC download");
+        throw std::runtime_error("Cannot allocate NOAA download");
     }
     const auto closeFile = [](std::FILE* handle) { std::fclose(handle); };
     std::unique_ptr<std::FILE, decltype(closeFile)> file(std::fopen(destination.c_str(), "wb"), closeFile);
     if (!file) {
-        throw std::system_error(errno, std::generic_category(), "Open NOAA ENC download file");
+        throw std::system_error(errno, std::generic_category(), "Open NOAA download file");
     }
-    const auto url = "https://www.charts.noaa.gov/ENCs/" + id + ".zip";
     std::array<char, CURL_ERROR_SIZE> error{};
-    DownloadSink sink{file.get()};
+    DownloadSink sink{file.get(), limit};
     curl_easy_setopt(transfer.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(transfer.get(), CURLOPT_ERRORBUFFER, error.data());
     curl_easy_setopt(transfer.get(), CURLOPT_USERAGENT, "chart-experiment3/1.0");
@@ -94,16 +102,21 @@ void fetchCell(const std::string& id, const fs::path& destination) {
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_LIMIT, 512L);
     curl_easy_setopt(transfer.get(), CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(transfer.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(maxArchiveBytes));
+    curl_easy_setopt(transfer.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(limit));
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEFUNCTION, writeDownload);
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEDATA, &sink);
+    if (stop.stop_possible()) {
+        curl_easy_setopt(transfer.get(), CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(transfer.get(), CURLOPT_XFERINFOFUNCTION, cancelDownload);
+        curl_easy_setopt(transfer.get(), CURLOPT_XFERINFODATA, &stop);
+    }
     const auto status = curl_easy_perform(transfer.get());
     if (status != CURLE_OK) {
         const char* detail = error[0] ? error.data() : curl_easy_strerror(status);
-        throw std::runtime_error("Cannot download NOAA ENC " + id + ": " + detail);
+        throw std::runtime_error("Cannot download " + url + ": " + detail);
     }
     if (std::fclose(file.release()) != 0 || sink.bytes == 0) {
-        throw std::runtime_error("NOAA ENC download is empty or could not be saved: " + id);
+        throw std::runtime_error("NOAA download is empty or could not be saved: " + url);
     }
 }
 
@@ -197,7 +210,7 @@ std::string normalizeNoaaCell(std::string_view cell) {
     return id;
 }
 
-fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refresh) {
+fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refresh, std::stop_token stop) {
     const auto id = normalizeNoaaCell(cell);
     const auto zip = dir / (id + ".zip");
     if (!refresh && fs::is_regular_file(fs::symlink_status(zip))) {
@@ -205,13 +218,17 @@ fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refre
     }
     const StagedDownload staging(dir.empty() ? fs::path(".") : dir);
     const auto file = staging.file();
-    fetchCell(id, file);
+    fetchNoaa("https://www.charts.noaa.gov/ENCs/" + id + ".zip", file, maxArchiveBytes, stop);
     validateDownload(file, id);
     fs::rename(file, zip);
     return zip;
 }
 
-std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir) {
+void downloadNoaaCatalogXml(const fs::path& destination, std::stop_token stop) {
+    fetchNoaa("https://www.charts.noaa.gov/ENCs/ENCProdCat_19115.xml", destination, maxCatalogBytes, stop);
+}
+
+std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir, std::stop_token stop) {
     const auto reader = openZip(zip);
     fs::create_directories(dir);
     if (!fs::is_directory(fs::symlink_status(dir)) || !fs::is_empty(dir)) {
@@ -224,6 +241,9 @@ std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir
     archive_entry* entry = nullptr;
     int status{};
     while ((status = archive_read_next_header(reader.get(), &entry)) == ARCHIVE_OK) {
+        if (stop.stop_requested()) {
+            throw std::runtime_error("ENC ZIP extraction canceled");
+        }
         if (++entryCount > maxArchiveEntries) {
             throw std::runtime_error("ENC ZIP contains too many entries");
         }
@@ -248,6 +268,9 @@ std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir
         std::ofstream output(target, std::ios::binary);
         output.exceptions(std::ios::badbit | std::ios::failbit);
         for (;;) {
+            if (stop.stop_requested()) {
+                throw std::runtime_error("ENC ZIP extraction canceled");
+            }
             const auto bytes = archive_read_data(reader.get(), buffer.data(), buffer.size());
             if (bytes < 0) {
                 throw archiveError(reader.get(), "Cannot extract ENC ZIP entry " + relative.string());

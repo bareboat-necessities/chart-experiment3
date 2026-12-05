@@ -238,7 +238,8 @@ public:
     explicit Impl(SDL_Window* window) : window_(window) {}
     ~Impl();
 
-    void initialize(const std::vector<Chart>& charts);
+    void initialize();
+    void addChart(const Chart& chart);
     bool draw(View view);
     void resize() { swapchainDirty_ = true; }
     [[nodiscard]] std::string deviceName() const { return deviceProperties_.deviceName; }
@@ -317,29 +318,29 @@ Renderer::Impl::~Impl() {
     }
 }
 
-void Renderer::Impl::initialize(const std::vector<Chart>& charts) {
-    charts_.reserve(charts.size());
-    for (const auto& chart : charts) {
-        auto& ordered = charts_.emplace_back();
-        ordered.chart = &chart;
-        ordered.tiles.reserve(chart.tiles.size());
-        for (const auto& tile : chart.tiles) {
-            if (!tile.vertices.empty() && tile.bounds.valid()) {
-                ordered.tiles.push_back(&tile);
-            }
-        }
-        std::ranges::stable_sort(ordered.tiles, {}, &Tile::order);
-    }
-    std::ranges::stable_sort(charts_, [](const auto& left, const auto& right) {
-        if (left.chart->usageBand != right.chart->usageBand) {
-            return left.chart->usageBand < right.chart->usageBand;
-        }
-        return left.chart->compilationScale > right.chart->compilationScale;
-    });
+void Renderer::Impl::initialize() {
     createInstance();
     selectDevice();
     createDevice();
     createFrames();
+}
+
+void Renderer::Impl::addChart(const Chart& chart) {
+    OrderedChart ordered{&chart, {}};
+    ordered.tiles.reserve(chart.tiles.size());
+    for (const auto& tile : chart.tiles) {
+        if (!tile.vertices.empty() && tile.bounds.valid()) {
+            ordered.tiles.push_back(&tile);
+        }
+    }
+    std::ranges::stable_sort(ordered.tiles, {}, &Tile::order);
+    const auto byScale = [](const OrderedChart& left, const OrderedChart& right) {
+        if (left.chart->usageBand != right.chart->usageBand) {
+            return left.chart->usageBand < right.chart->usageBand;
+        }
+        return left.chart->compilationScale > right.chart->compilationScale;
+    };
+    charts_.insert(std::ranges::upper_bound(charts_, ordered, byScale), std::move(ordered));
 }
 
 void Renderer::Impl::createInstance() {
@@ -971,11 +972,13 @@ bool Renderer::Impl::draw(View view) {
     return true;
 }
 
-Renderer::Renderer(SDL_Window* window, const std::vector<Chart>& charts) : impl_(std::make_unique<Impl>(window)) {
-    impl_->initialize(charts);
+Renderer::Renderer(SDL_Window* window) : impl_(std::make_unique<Impl>(window)) {
+    impl_->initialize();
 }
 
 Renderer::~Renderer() = default;
+
+void Renderer::addChart(const Chart& chart) { impl_->addChart(chart); }
 
 bool Renderer::draw(View view) { return impl_->draw(view); }
 

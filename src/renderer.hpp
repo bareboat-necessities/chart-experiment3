@@ -10,13 +10,15 @@ namespace chart {
 
 class Renderer {
 public:
-    // The window and charts outlive the renderer. Chart tiles remain immutable.
-    Renderer(SDL_Window* window, const std::vector<Chart>& charts);
+    explicit Renderer(SDL_Window* window);
     ~Renderer();
 
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
+    // The window and registered charts outlive the renderer. Register immutable
+    // charts on the render thread so resident GPU geometry can be reused.
+    void addChart(const Chart& chart);
     bool draw(View view);
     void resize();
     [[nodiscard]] std::string deviceName() const;

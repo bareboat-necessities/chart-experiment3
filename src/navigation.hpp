@@ -2,6 +2,8 @@
 
 #include "chart.hpp"
 
+#include <span>
+
 namespace chart {
 
 class Navigation {
@@ -23,6 +25,6 @@ private:
     View view_;
 };
 
-[[nodiscard]] Bounds combinedBounds(const std::vector<Chart>& charts);
+[[nodiscard]] Bounds combinedBounds(std::span<const Bounds> bounds);
 
 } // namespace chart

@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -20,11 +21,18 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 
 namespace chart {
 namespace {
 
 namespace fs = std::filesystem;
+
+void checkStop(const std::stop_token& stop) {
+    if (stop.stop_requested()) {
+        throw std::runtime_error("Chart preparation canceled");
+    }
+}
 
 class TemporaryDirectory {
 public:
@@ -49,20 +57,26 @@ private:
 
 class CacheLock {
 public:
-    explicit CacheLock(const fs::path& file) {
+    explicit CacheLock(const fs::path& file, std::stop_token stop) {
+        checkStop(stop);
         descriptor_ = ::open(file.c_str(), O_RDONLY | O_CREAT | O_CLOEXEC, 0600);
         if (descriptor_ < 0) {
             throw std::system_error(errno, std::generic_category(), "Open chart cache lock");
         }
-        for (;;) {
-            if (::flock(descriptor_, LOCK_EX) == 0) {
-                break;
-            }
-            if (errno != EINTR) {
+        try {
+            const int mode = stop.stop_possible() ? LOCK_EX | LOCK_NB : LOCK_EX;
+            while (::flock(descriptor_, mode) != 0) {
                 const int error = errno;
-                ::close(descriptor_);
-                throw std::system_error(error, std::generic_category(), "Lock chart cache");
+                checkStop(stop);
+                if (error == EWOULDBLOCK) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                } else if (error != EINTR) {
+                    throw std::system_error(error, std::generic_category(), "Lock chart cache");
+                }
             }
+        } catch (...) {
+            ::close(descriptor_);
+            throw;
         }
     }
     ~CacheLock() { ::close(descriptor_); }
@@ -99,7 +113,7 @@ std::vector<fs::path> localCellUpdates(const fs::path& base) {
     return inputs;
 }
 
-std::string fingerprint(const std::vector<fs::path>& paths) {
+std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop) {
     using Digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
     Digest digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
@@ -112,6 +126,7 @@ std::string fingerprint(const std::vector<fs::path>& paths) {
     };
     std::array<char, 64 * 1024> buffer{};
     for (const auto& path : paths) {
+        checkStop(stop);
         const std::string name = path.filename().string();
         const std::string length = std::to_string(fs::file_size(path));
         update(name.c_str(), name.size() + 1);
@@ -122,6 +137,7 @@ std::string fingerprint(const std::vector<fs::path>& paths) {
             throw std::runtime_error("Cannot read chart source " + path.string());
         }
         while (input.read(buffer.data(), buffer.size()) || input.gcount() != 0) {
+            checkStop(stop);
             update(buffer.data(), static_cast<std::size_t>(input.gcount()));
         }
         if (!input.eof() || input.bad()) {
@@ -143,14 +159,16 @@ std::string fingerprint(const std::vector<fs::path>& paths) {
     return key;
 }
 
-Chart compileFile(const fs::path& path) {
+Chart compileFile(const fs::path& path, std::stop_token stop) {
+    checkStop(stop);
     std::cerr << "Preprocessing " << path.filename().string() << '\n';
-    return compileEnc(path);
+    return compileEnc(path, stop);
 }
 
-Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::string& cell) {
+Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::string& cell,
+               std::stop_token stop) {
     const auto mesh = meshes / ("noaa-" + cell + ".mesh");
-    const CacheLock lock(mesh.string() + ".lock");
+    const CacheLock lock(mesh.string() + ".lock", stop);
     if (!sources.refresh) {
         if (auto cached = cachedChart(mesh)) {
             return std::move(*cached);
@@ -165,19 +183,19 @@ Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::s
 
     auto prepare = [&](const fs::path& zip) {
         const TemporaryDirectory temporary(meshes);
-        const auto paths = extractEncArchive(zip, temporary.path());
+        const auto paths = extractEncArchive(zip, temporary.path(), stop);
         const auto base = std::ranges::find_if(paths, [&](const fs::path& path) {
             return path.stem() == cell;
         });
         if (base == paths.end()) {
             throw std::runtime_error("NOAA archive did not contain " + cell + ".000");
         }
-        return compileFile(*base);
+        return compileFile(*base, stop);
     };
     auto downloadAndPrepare = [&] {
         fs::create_directories(downloads);
         const TemporaryDirectory temporary(downloads);
-        const auto zip = downloadNoaaCell(cell, temporary.path(), true);
+        const auto zip = downloadNoaaCell(cell, temporary.path(), true, stop);
         auto result = prepare(zip);
         fs::rename(zip, saved);
         return result;
@@ -188,7 +206,7 @@ Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::s
         try {
             result = prepare(saved);
         } catch (const std::exception&) {
-            if (sources.offline) {
+            if (sources.offline || stop.stop_requested()) {
                 throw;
             }
             result = downloadAndPrepare();
@@ -200,29 +218,30 @@ Chart loadNoaa(const ChartSources& sources, const fs::path& meshes, const std::s
     return result;
 }
 
-Chart loadLocalCell(const fs::path& source, const fs::path& meshes) {
-    const std::string key = fingerprint(localCellUpdates(source));
+Chart loadLocalCell(const fs::path& source, const fs::path& meshes, std::stop_token stop) {
+    const std::string key = fingerprint(localCellUpdates(source), stop);
     const auto mesh = meshes / ("cell-" + key + ".mesh");
     if (auto cached = cachedChart(mesh)) {
         return std::move(*cached);
     }
-    auto result = compileFile(source);
-    if (fingerprint(localCellUpdates(source)) != key) {
+    auto result = compileFile(source, stop);
+    if (fingerprint(localCellUpdates(source), stop) != key) {
         throw std::runtime_error("ENC cell changed during preprocessing: " + source.string());
     }
     writeCache(mesh, result);
     return result;
 }
 
-std::vector<Chart> loadLocalArchive(const fs::path& source, const fs::path& meshes) {
-    const std::string key = fingerprint({source});
+std::vector<Chart> loadLocalArchive(const fs::path& source, const fs::path& meshes, std::stop_token stop) {
+    const std::string key = fingerprint({source}, stop);
     const auto group = meshes / ("archive-" + key);
-    const CacheLock lock(group.string() + ".lock");
+    const CacheLock lock(group.string() + ".lock", stop);
     std::ifstream manifest(group / "count");
     std::size_t count{};
     if (manifest >> count && count > 0 && count <= 100'000) {
         std::vector<Chart> result;
         for (std::size_t index = 1; index <= count; ++index) {
+            checkStop(stop);
             auto cached = cachedChart(group / (std::to_string(index) + ".mesh"));
             if (!cached) {
                 break;
@@ -237,17 +256,17 @@ std::vector<Chart> loadLocalArchive(const fs::path& source, const fs::path& mesh
     const TemporaryDirectory temporary(meshes);
     const auto assembled = temporary.path() / "ready";
     fs::create_directory(assembled);
-    auto paths = extractEncArchive(source, temporary.path() / "source");
+    auto paths = extractEncArchive(source, temporary.path() / "source", stop);
     std::ranges::sort(paths);
     std::vector<Chart> result;
     for (const auto& base : paths) {
-        result.push_back(compileFile(base));
+        result.push_back(compileFile(base, stop));
         writeCache(assembled / (std::to_string(result.size()) + ".mesh"), result.back());
     }
     if (result.empty()) {
         throw std::runtime_error("ENC archive contains no base cells: " + source.string());
     }
-    if (fingerprint({source}) != key) {
+    if (fingerprint({source}, stop) != key) {
         throw std::runtime_error("ENC archive changed during preprocessing: " + source.string());
     }
     std::ofstream newManifest(assembled / "count");
@@ -273,6 +292,27 @@ std::string lowerExtension(const fs::path& path) {
     return result;
 }
 
+void discoverLocal(const fs::path& input, std::set<fs::path>& local, std::stop_token stop) {
+    const auto path = fs::canonical(input);
+    if (fs::is_directory(path)) {
+        bool found = false;
+        for (const auto& item : fs::recursive_directory_iterator(path)) {
+            checkStop(stop);
+            if (item.is_regular_file() && item.path().extension() == ".000") {
+                local.insert(fs::canonical(item.path()));
+                found = true;
+            }
+        }
+        if (!found) {
+            throw std::runtime_error("No .000 ENC cells in " + path.string());
+        }
+    } else if (fs::is_regular_file(path) && (path.extension() == ".000" || lowerExtension(path) == ".zip")) {
+        local.insert(path);
+    } else {
+        throw std::runtime_error("Expected an ENC .000 file, ZIP, or directory: " + path.string());
+    }
+}
+
 } // namespace
 
 fs::path defaultCacheDirectory() {
@@ -287,49 +327,113 @@ fs::path defaultCacheDirectory() {
     throw std::runtime_error("Set HOME or provide --cache-dir");
 }
 
-std::vector<Chart> loadCharts(const ChartSources& sources) {
+void streamCharts(const ChartSources& sources, const std::function<void(Chart)>& onChart,
+                  const std::function<void(LoadProgress)>& onProgress, std::stop_token stop) {
+    if (stop.stop_requested()) {
+        return;
+    }
     const auto meshes = sources.cacheDirectory / "meshes" / CHART_CACHE_VERSION;
     fs::create_directories(meshes);
-    std::vector<Chart> result;
-    std::set<std::string> cells;
-    for (const auto& cell : sources.noaaCells) {
-        const auto name = normalizeNoaaCell(cell);
-        if (cells.insert(name).second) {
-            result.push_back(loadNoaa(sources, meshes, name));
+
+    std::size_t failures = 0;
+    std::vector<std::string> errors;
+    auto attempt = [&](const auto& work) {
+        if (!stop.stop_requested()) {
+            try {
+                work();
+            } catch (const std::exception& error) {
+                if (!stop.stop_requested()) {
+                    ++failures;
+                    constexpr std::size_t displayedErrors = 3;
+                    if (errors.size() < displayedErrors) {
+                        errors.emplace_back(error.what());
+                    }
+                }
+            }
         }
+    };
+    auto progress = [&](std::size_t completed, std::size_t total, std::string label = {}) {
+        if (onProgress && !stop.stop_requested()) {
+            onProgress({completed, total, std::move(label)});
+        }
+    };
+
+    std::vector<std::string> cells;
+    std::set<std::string> seen;
+    auto addCell = [&](std::string name) {
+        if (seen.insert(name).second) {
+            cells.push_back(std::move(name));
+        }
+    };
+    for (const auto& name : sources.noaaCells) {
+        attempt([&] { addCell(normalizeNoaaCell(name)); });
+    }
+    if (sources.area) {
+        progress(0, 0, "Finding NOAA cells for this area");
+        attempt([&] {
+            auto matches = noaaCellsForArea(*sources.area, sources.cacheDirectory, sources.refresh,
+                                            sources.offline, stop);
+            if (matches.empty() && !stop.stop_requested()) {
+                throw std::runtime_error("No NOAA ENC cells overlap the requested area");
+            }
+            for (auto& cell : matches) {
+                addCell(std::move(cell));
+            }
+        });
     }
 
     std::set<fs::path> local;
     for (const auto& input : sources.localInputs) {
-        const auto path = fs::canonical(input);
-        if (fs::is_directory(path)) {
-            bool found = false;
-            for (const auto& item : fs::recursive_directory_iterator(path)) {
-                if (item.is_regular_file() && item.path().extension() == ".000") {
-                    local.insert(fs::canonical(item.path()));
-                    found = true;
-                }
-            }
-            if (!found) {
-                throw std::runtime_error("No .000 ENC cells in " + path.string());
-            }
-        } else if (fs::is_regular_file(path) &&
-                   (path.extension() == ".000" || lowerExtension(path) == ".zip")) {
-            local.insert(path);
-        } else {
-            throw std::runtime_error("Expected an ENC .000 file, ZIP, or directory: " + path.string());
+        attempt([&] { discoverLocal(input, local, stop); });
+    }
+    const std::size_t total = cells.size() + local.size();
+    std::size_t completed = 0;
+    for (const auto& name : cells) {
+        if (stop.stop_requested()) {
+            return;
         }
+        progress(completed, total, name);
+        std::optional<Chart> result;
+        attempt([&] { result = loadNoaa(sources, meshes, name, stop); });
+        if (result && !stop.stop_requested()) {
+            onChart(std::move(*result));
+        }
+        ++completed;
     }
     for (const auto& path : local) {
+        if (stop.stop_requested()) {
+            return;
+        }
+        progress(completed, total, path.filename().string());
         if (path.extension() == ".000") {
-            result.push_back(loadLocalCell(path, meshes));
+            std::optional<Chart> result;
+            attempt([&] { result = loadLocalCell(path, meshes, stop); });
+            if (result && !stop.stop_requested()) {
+                onChart(std::move(*result));
+            }
         } else {
-            for (auto& entry : loadLocalArchive(path, meshes)) {
-                result.push_back(std::move(entry));
+            std::vector<Chart> archive;
+            attempt([&] { archive = loadLocalArchive(path, meshes, stop); });
+            for (auto& entry : archive) {
+                if (stop.stop_requested()) {
+                    return;
+                }
+                onChart(std::move(entry));
             }
         }
+        ++completed;
     }
-    return result;
+    if (stop.stop_requested()) {
+        return;
+    }
+    progress(completed, total);
+    if (failures != 0) {
+        std::string message = std::to_string(failures) + " chart source(s) could not be prepared";
+        for (const auto& error : errors) {
+            message += "\n" + error;
+        }
+        throw std::runtime_error(message);
+    }
 }
 
 } // namespace chart

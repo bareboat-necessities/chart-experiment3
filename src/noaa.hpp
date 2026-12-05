@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -8,11 +9,14 @@
 namespace chart {
 
 std::string normalizeNoaaCell(std::string_view cell);
-std::filesystem::path downloadNoaaCell(std::string_view cell, const std::filesystem::path& dir, bool refresh);
+std::filesystem::path downloadNoaaCell(std::string_view cell, const std::filesystem::path& dir, bool refresh,
+                                       std::stop_token stop = {});
+void downloadNoaaCatalogXml(const std::filesystem::path& destination, std::stop_token stop);
 
 // Extract into a new or empty private directory. Numbered updates stay beside
 // their base cells so GDAL can apply them when opening a returned .000 file.
 std::vector<std::filesystem::path> extractEncArchive(const std::filesystem::path& zip,
-                                                     const std::filesystem::path& dir);
+                                                     const std::filesystem::path& dir,
+                                                     std::stop_token stop = {});
 
 } // namespace chart

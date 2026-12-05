@@ -1,8 +1,12 @@
 #pragma once
 
 #include "chart.hpp"
+#include "noaa_catalog.hpp"
 
 #include <filesystem>
+#include <functional>
+#include <optional>
+#include <stop_token>
 
 namespace chart {
 
@@ -12,9 +16,20 @@ struct ChartSources {
     std::vector<std::filesystem::path> localInputs;
     bool refresh{};
     bool offline{};
+    std::optional<NoaaArea> area;
+};
+
+struct LoadProgress {
+    std::size_t completed{};
+    std::size_t total{};
+    std::string label;
 };
 
 std::filesystem::path defaultCacheDirectory();
-std::vector<Chart> loadCharts(const ChartSources& sources);
+
+// Callbacks run on the calling thread. Successfully prepared cells are offered
+// before any later error is reported. A stop request ends the stream quietly.
+void streamCharts(const ChartSources& sources, const std::function<void(Chart)>& onChart,
+                  const std::function<void(LoadProgress)>& onProgress = {}, std::stop_token stop = {});
 
 } // namespace chart

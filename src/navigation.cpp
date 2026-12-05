@@ -55,17 +55,17 @@ void Navigation::constrain() {
     view_.center.y = std::clamp(view_.center.y, -worldWidth * 0.5, worldWidth * 0.5);
 }
 
-Bounds combinedBounds(const std::vector<Chart>& charts) {
-    if (charts.empty()) {
+Bounds combinedBounds(std::span<const Bounds> bounds) {
+    if (bounds.empty()) {
         return {};
     }
 
     // Remove the largest gap between cell centers to choose the initial world
     // copy. This keeps cells spanning the antimeridian in one fitted view.
     std::vector<double> centers;
-    centers.reserve(charts.size());
-    for (const auto& entry : charts) {
-        centers.push_back(std::remainder(entry.bounds.center().x, worldWidth));
+    centers.reserve(bounds.size());
+    for (const auto& entry : bounds) {
+        centers.push_back(std::remainder(entry.center().x, worldWidth));
     }
     std::ranges::sort(centers);
     double west = centers.front();
@@ -79,15 +79,14 @@ Bounds combinedBounds(const std::vector<Chart>& charts) {
     }
 
     Bounds result;
-    for (const auto& entry : charts) {
-        const double center = entry.bounds.center().x;
+    for (const auto& entry : bounds) {
+        const double center = entry.center().x;
         double wrapped = std::remainder(center, worldWidth);
         if (wrapped < west) {
             wrapped += worldWidth;
         }
         const double shift = wrapped - center;
-        result.merge({entry.bounds.west + shift, entry.bounds.south,
-                      entry.bounds.east + shift, entry.bounds.north});
+        result.merge({entry.west + shift, entry.south, entry.east + shift, entry.north});
     }
     return result;
 }

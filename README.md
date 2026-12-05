@@ -7,7 +7,7 @@ Chart Experiment 3 is a C++20 Vulkan chartplotter for NOAA S-57 Electronic Navig
 ```sh
 sudo apt update
 sudo apt install build-essential ca-certificates cmake glslang-tools ninja-build pkg-config \
-  libarchive-dev libcurl4-openssl-dev libgdal-dev libgeos-dev libsdl2-dev libssl-dev libvulkan-dev \
+  libarchive-dev libcurl4-openssl-dev libgdal-dev libgeos-dev libsdl2-dev libssl-dev libvulkan-dev libxml2-dev \
   mesa-vulkan-drivers vulkan-tools zlib1g-dev
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -34,6 +34,12 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 ## Choose charts and prepare the cache
 
 ```sh
+# Open a New York Harbor area while its NOAA cells download and prepare in the background.
+./build/chartplotter --area=-74.04,40.68,-73.99,40.71
+
+# Reopen the same prepared area with no internet connection.
+./build/chartplotter --area=-74.04,40.68,-73.99,40.71 --offline
+
 # Download and open a Boston Harbor cell.
 ./build/chartplotter --cell US5BOSCD
 
@@ -54,6 +60,8 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 # Fetch the latest available edition and updates, then warm its cache.
 ./build/chartplotter --cell US5BOSCD --refresh --prepare-only
 ```
+
+`--area` takes west, south, east and north in decimal degrees. The viewer looks up overlapping cell coverage in the NOAA product catalog and starts fitted to that box. Charts appear as they finish preparing, and you can pan or zoom during loading. The catalog and finished cells remain cached if you close the window during preparation. Add `--prepare-only` to cache an area without a desktop, or `--refresh` to fetch a fresh catalog and chart updates.
 
 Keep `.001`, `.002` and other update files beside their `.000` base cell when importing extracted data. GDAL applies available updates during preprocessing. Select cell IDs from the [NOAA individual ENC list](https://charts.noaa.gov/ENCs/ENCsIndv.shtml) or download a ZIP from the [regional download page](https://charts.noaa.gov/ENCs/ENCs.shtml). NOAA publishes the [ENC User Agreement](https://charts.noaa.gov/ENCs/ENC_Agreement.shtml).
 
