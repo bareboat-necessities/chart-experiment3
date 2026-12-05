@@ -20,6 +20,11 @@ void Navigation::fit(Bounds bounds, Point viewport, double viewportFraction) {
     constrain();
 }
 
+void Navigation::restore(View view, Point viewport) {
+    view_ = view;
+    setViewport(viewport);
+}
+
 Point Navigation::worldAt(Point screen) const {
     return {view_.center.x + (screen.x - viewport_.x * 0.5) * view_.metersPerPixel,
             view_.center.y - (screen.y - viewport_.y * 0.5) * view_.metersPerPixel};

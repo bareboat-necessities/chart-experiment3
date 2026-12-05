@@ -1,6 +1,8 @@
 #include "background_loader.hpp"
+#include "cache.hpp"
 #include "charts.hpp"
 #include "navigation.hpp"
+#include "noaa.hpp"
 #include "noaa_raster.hpp"
 #include "noaa_view_loader.hpp"
 #include "png_snapshot.hpp"
@@ -54,7 +56,8 @@ constexpr std::string_view usage =
     "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N] [--snapshot FILE.png]\n"
     "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
     "\n"
-    "Without chart inputs, opens NOAA cell US5NYCBG (New York Lower Bay).\n"
+    "An interactive launch without chart inputs reopens the last NOAA view, if saved.\n"
+    "The initial default cell is US5NYCBG (New York Lower Bay).\n"
     "--area selects overlapping NOAA cells from longitude/latitude bounds in degrees.\n"
     "--view frames longitude/latitude bounds without adding a margin or selecting cells.\n"
     "Charts are downloaded and prepared in the background, then shown as they become ready.\n"
@@ -71,7 +74,8 @@ constexpr std::string_view usage =
     "  --palette day|dusk|night\n"
     "  --safety-depth M --safety-contour M --shallow-contour M --deep-contour M\n"
     "  --depth-shades 2|4 --shallow-pattern on|off --contour-labels on|off\n"
-    "  --symbols traditional|simplified --boundaries symbolized|plain\n"
+    "  --symbols traditional|simplified (default traditional)\n"
+    "  --boundaries symbolized|plain\n"
     "  --data-quality on|off --shallow-water-dangers on|off\n"
     "  --date-range YYYY-MM-DD,YYYY-MM-DD\n";
 
@@ -255,10 +259,40 @@ Options parse(int argc, char** argv) {
     if (!options.help && options.sources.cacheDirectory.empty()) {
         options.sources.cacheDirectory = chart::defaultCacheDirectory();
     }
-    if (options.sources.localInputs.empty() && options.sources.noaaCells.empty() && !options.sources.area) {
-        options.sources.noaaCells.emplace_back("US5NYCBG");
-    }
     return options;
+}
+
+bool hasSources(const chart::ChartSources& sources) {
+    return sources.area || !sources.noaaCells.empty() || !sources.localInputs.empty();
+}
+
+bool cachedNoaaArchive(const std::filesystem::path& cacheDirectory, const std::string& cell) {
+    std::error_code error;
+    return std::filesystem::is_regular_file(cacheDirectory / "noaa" / (cell + ".zip"), error);
+}
+
+std::string defaultCell(const chart::ChartSources& sources, bool recoverOffline) {
+    const std::string initial = "US5NYCBG";
+    if (!recoverOffline || !sources.offline || cachedNoaaArchive(sources.cacheDirectory, initial)) return initial;
+
+    namespace fs = std::filesystem;
+    std::error_code error;
+    std::optional<std::pair<fs::file_time_type, std::string>> newest;
+    for (fs::directory_iterator file(sources.cacheDirectory / "noaa", error), end; !error && file != end;
+         file.increment(error)) {
+        std::error_code infoError;
+        if (file->path().extension() != ".zip" || !file->is_regular_file(infoError)) continue;
+        const auto cell = file->path().stem().string();
+        try {
+            if (chart::normalizeNoaaCell(cell) != cell) continue;
+        } catch (const std::runtime_error&) {
+            continue;
+        }
+        const auto time = file->last_write_time(infoError);
+        const auto candidate = std::pair{time, cell};
+        if (!infoError && (!newest || candidate > *newest)) newest = candidate;
+    }
+    return newest ? newest->second : initial;
 }
 
 struct Sdl {
@@ -295,8 +329,9 @@ double distance(Point a, Point b) {
 
 class Interaction {
 public:
-    Interaction(SDL_Window* window, chart::Bounds home, bool exactView, bool fixedSnapshot)
-        : window_(window), home_(home), exactView_(exactView), fixedSnapshot_(fixedSnapshot) {
+    Interaction(SDL_Window* window, chart::Bounds home, bool exactView, bool fixedSnapshot,
+                std::optional<chart::View> savedHome)
+        : window_(window), home_(home), savedHome_(savedHome), exactView_(exactView), fixedSnapshot_(fixedSnapshot) {
         fitHome(windowSize(window_));
     }
 
@@ -360,7 +395,9 @@ public:
 
 private:
     void fitHome(Point viewport) {
-        if (exactView_) {
+        if (savedHome_) {
+            navigation_.restore(*savedHome_, viewport);
+        } else if (exactView_) {
             navigation_.fit(home_, viewport, 1.0);
         } else {
             navigation_.fit(home_, viewport);
@@ -493,6 +530,7 @@ private:
 
     SDL_Window* window_;
     chart::Bounds home_;
+    std::optional<chart::View> savedHome_;
     Navigation navigation_;
     bool exactView_{};
     bool fixedSnapshot_{};
@@ -546,15 +584,19 @@ struct RasterViewport {
     std::uint32_t height;
 };
 
-RasterViewport rasterViewport(chart::View view, Point logical, int drawableWidth, int drawableHeight) {
+chart::Bounds viewportBounds(chart::View view, Point logical) {
     const double halfWidth = logical.x * view.metersPerPixel * 0.5;
     const double halfHeight = logical.y * view.metersPerPixel * 0.5;
+    return {view.center.x - halfWidth, view.center.y - halfHeight,
+            view.center.x + halfWidth, view.center.y + halfHeight};
+}
+
+RasterViewport rasterViewport(chart::View view, Point logical, int drawableWidth, int drawableHeight) {
     const double scale = std::min({
         1.0, static_cast<double>(chart::maxNoaaRasterEdge) / std::max(drawableWidth, drawableHeight),
         std::sqrt(static_cast<double>(chart::maxNoaaRasterPixels) / (1.0 * drawableWidth * drawableHeight))
     });
-    return {{view.center.x - halfWidth, view.center.y - halfHeight,
-             view.center.x + halfWidth, view.center.y + halfHeight},
+    return {viewportBounds(view, logical),
             static_cast<std::uint32_t>(std::max(1.0, std::floor(drawableWidth * scale))),
             static_cast<std::uint32_t>(std::max(1.0, std::floor(drawableHeight * scale)))};
 }
@@ -576,22 +618,38 @@ void show(const Options& options) {
         throw std::runtime_error(SDL_GetError());
     }
     SDL_SetWindowMinimumSize(window.get(), 160, 160);
+    const bool batchMode = options.frames != 0 || !options.snapshot.empty();
+    const bool nativeSession = !batchMode && options.sources.localInputs.empty() && options.portrayal != Portrayal::noaa;
+    const bool resume = nativeSession && !hasSources(options.sources) && !options.view;
+    std::error_code catalogError;
+    const bool cachedCatalog = std::filesystem::is_regular_file(options.sources.cacheDirectory /
+                                                                "noaa" / "catalog-v1.txt", catalogError);
+    auto saved = resume ? chart::readNoaaSession(options.sources.cacheDirectory) : std::nullopt;
+    auto startupSources = options.sources;
+    if (saved) {
+        for (const auto& cell : saved->cells) {
+            if (cachedNoaaArchive(options.sources.cacheDirectory, cell)) startupSources.noaaCells.push_back(cell);
+        }
+        if (options.sources.offline && !cachedCatalog && startupSources.noaaCells.empty()) saved.reset();
+    }
     const auto& requestedView = options.view ? options.view : options.sources.area;
     Interaction interaction(window.get(), initialBounds(requestedView), options.view.has_value(),
-                            options.view.has_value() && !options.snapshot.empty());
+                            options.view.has_value() && !options.snapshot.empty(),
+                            saved ? std::optional{saved->view} : std::nullopt);
     std::list<chart::Chart> charts;
     std::vector<chart::Bounds> bounds;
     chart::Renderer renderer(window.get());
     std::cout << "Vulkan device " << renderer.deviceName() << std::endl;
-    const bool batchMode = options.frames != 0 || !options.snapshot.empty();
     const bool followViewport = !batchMode && options.sources.localInputs.empty() &&
-        (!options.sources.offline || std::filesystem::is_regular_file(options.sources.cacheDirectory /
-                                                                     "noaa" / "catalog-v1.txt"));
-    auto startupSources = options.sources;
+        (!options.sources.offline || cachedCatalog);
+    if (saved && (cachedCatalog || startupSources.noaaCells.empty())) {
+        startupSources.area = chart::noaaViewport(interaction.view(), windowSize(window.get())).area;
+    }
+    if (!hasSources(startupSources)) startupSources.noaaCells.push_back(defaultCell(startupSources, resume));
     if (followViewport && startupSources.area) {
         startupSources.areaUsageBand = chart::noaaViewport(interaction.view(), windowSize(window.get())).maxUsageBand;
     }
-    chart::BackgroundLoader loader(std::move(startupSources), followViewport);
+    chart::BackgroundLoader loader(std::move(startupSources), followViewport, !saved);
     std::optional<chart::NoaaViewLoader> noaa;
     if (options.portrayal == Portrayal::noaa) {
         const auto event = SDL_RegisterEvents(1);
@@ -616,6 +674,35 @@ void show(const Options& options) {
     const int targetFrames = std::max(1, options.frames);
     int presented = 0;
     std::string title;
+    auto lastSaved = saved;
+    bool reportedSaveError = false;
+    const auto rememberView = [&] {
+        if (!nativeSession || charts.empty()) return;
+        const auto view = interaction.view();
+        const auto viewport = viewportBounds(view, windowSize(window.get()));
+        chart::NoaaSession session{view, {}};
+        for (const auto& entry : charts) {
+            const auto& bounds = entry.bounds;
+            const double shift = std::round((view.center.x - bounds.center().x) / chart::worldWidth) * chart::worldWidth;
+            if (viewport.intersects({bounds.west + shift, bounds.south, bounds.east + shift, bounds.north})) {
+                session.cells.push_back(entry.name);
+                if (session.cells.size() == chart::maxNoaaSessionCells) break;
+            }
+        }
+        if (session.cells.empty()) return;
+        std::ranges::sort(session.cells);
+        if (lastSaved && view.center.x == lastSaved->view.center.x && view.center.y == lastSaved->view.center.y &&
+            view.metersPerPixel == lastSaved->view.metersPerPixel && session.cells == lastSaved->cells) return;
+        try {
+            chart::writeNoaaSession(options.sources.cacheDirectory, session);
+            lastSaved = std::move(session);
+        } catch (const std::exception& failure) {
+            if (!reportedSaveError) {
+                std::cerr << "Could not save NOAA view: " << failure.what() << '\n';
+                reportedSaveError = true;
+            }
+        }
+    };
     auto handle = [&](const SDL_Event& event) {
         switch (interaction.handle(event)) {
         case Interaction::Action::quit:
@@ -674,7 +761,7 @@ void show(const Options& options) {
                 renderer.addChart(charts.emplace_back(std::move(entry)));
                 chartsChanged = true;
             }
-            if (!initialReady && !requestedView && !update->charts.empty()) {
+            if (!initialReady && !saved && !requestedView && !update->charts.empty()) {
                 interaction.setHome(chart::combinedBounds(bounds), !moved);
             }
             if (update->progress) {
@@ -683,6 +770,7 @@ void show(const Options& options) {
             finished = update->finished;
             if (update->finished) {
                 error = std::move(update->error);
+                rememberView();
                 if (stats.cells != 0 && chartsChanged) {
                     stats.print();
                 } else if (!initialReady && stats.cells == 0 && error.empty()) {
@@ -799,6 +887,7 @@ void show(const Options& options) {
             SDL_Delay(16);
         }
     }
+    rememberView();
     if (!options.snapshot.empty()) {
         throw std::runtime_error("The window closed before the Vulkan snapshot was captured");
     }
@@ -807,7 +896,9 @@ void show(const Options& options) {
 void prepare(const Options& options) {
     ChartStats stats;
     std::vector<chart::Bounds> bounds;
-    chart::streamCharts(options.sources, [&](chart::Chart entry) {
+    auto sources = options.sources;
+    if (!hasSources(sources)) sources.noaaCells.push_back(defaultCell(sources, false));
+    chart::streamCharts(sources, [&](chart::Chart entry) {
         stats.add(entry);
         bounds.push_back(entry.bounds);
     });

@@ -61,6 +61,39 @@ cell_prepared() {
     [[ -s "$cache/noaa/$1.zip" ]] && compgen -G "$cache/meshes/*/*/noaa-$1-*.mesh" >/dev/null
 }
 
+cache_fingerprints() (
+    shopt -s nullglob
+    for cell in US5BOSCD US5BOSCE US5BOSCF; do
+        meshes=("$cache"/meshes/*/*/noaa-"$cell"-*.mesh)
+        (( ${#meshes[@]} != 0 )) || return 1
+        sha256sum "$cache/noaa/$cell.zip" "${meshes[@]}"
+    done
+)
+
+read_view_title() {
+    local candidate
+    candidate=$(xdotool getwindowname "$window") || return 1
+    [[ $candidate == 'NOAA ENC Chartplotter | '*" m/px" ]] || return 1
+    view_title=$candidate
+}
+
+close_plotter() {
+    xdotool key Escape
+    local deadline=$((SECONDS + 10))
+    while kill -0 "$plotter_pid" 2>/dev/null; do
+        if (( SECONDS >= deadline )); then
+            printf '%s\n' 'Chartplotter did not close after Escape.' >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    wait "$plotter_pid"
+    plotter_pid=
+    if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$log"; then
+        return 1
+    fi
+}
+
 : > "$log"
 "$plotter" --portrayal native --area=-71.017,42.329,-70.997,42.339 --size 640x400 \
     --cache-dir "$cache" "${options[@]}" > "$log" 2>&1 &
@@ -90,6 +123,8 @@ if grep -Fq 'Ready with 3 ENC cell(s)' "$log"; then
     printf '%s\n' 'The eastern cell loaded before the viewport zoomed out.' >&2
     exit 1
 fi
+wait_for 'the settled view before zooming' read_view_title
+before_zoom_title=$view_title
 
 # Widen the view around its western edge so the viewport reaches the next seam.
 xdotool mousemove --window "$window" 32 200 click --repeat 9 --delay 35 5
@@ -97,18 +132,54 @@ wait_for_chart 'Ready with 3 ENC cell(s)'
 cell_prepared US5BOSCF
 test ! -e "$cache/noaa-raster-v1"
 
-xdotool key Escape
-deadline=$((SECONDS + 10))
-while kill -0 "$plotter_pid" 2>/dev/null; do
-    if (( SECONDS >= deadline )); then
-        printf '%s\n' 'Chartplotter did not close after Escape.' >&2
-        exit 1
-    fi
-    sleep 0.1
-done
-wait "$plotter_pid"
-plotter_pid=
-if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$log"; then
+zoom_changed() { read_view_title && [[ $view_title != "$before_zoom_title" ]]; }
+wait_for 'the settled zoomed view' zoom_changed
+saved_view_title=$view_title
+close_plotter
+cache_fingerprints > "$work/before-restart"
+
+# The saved chart IDs must be sufficient to reopen the prepared view without the index.
+mv "$cache/noaa/catalog-v1.txt" "$work/catalog-v1.txt"
+log="$work/restart.log"
+: > "$log"
+"$plotter" --portrayal native --offline --size 640x400 --cache-dir "$cache" > "$log" 2>&1 &
+plotter_pid=$!
+wait_for_chart 'Ready with 3 ENC cell(s)'
+window=$(timeout 10s xdotool search --sync --limit 1 --onlyvisible --name '^NOAA ENC Chartplotter')
+xdotool windowfocus --sync "$window"
+view_restored() { read_view_title && [[ $view_title == "$saved_view_title" ]]; }
+wait_for 'the previous view scale after restart' view_restored
+close_plotter
+if grep -Fq 'Preprocessing ' "$log"; then
+    printf '%s\n' 'Chartplotter rebuilt a prepared ENC mesh after restarting.' >&2
     exit 1
 fi
-printf '%s\n' 'Native chartplotter rendered neighboring ENC cells after drag and wheel zoom.'
+cache_fingerprints > "$work/after-restart"
+cmp "$work/before-restart" "$work/after-restart"
+test ! -e "$cache/noaa-raster-v1"
+
+# Simulate an upgrade from a version that cached charts before saving views.
+fallback="$work/cache-without-view"
+mkdir -p "$fallback/noaa"
+cp -a "$cache/portrayal" "$cache/meshes" "$fallback/"
+cp -a "$cache/noaa/"US5BOSC{D,E,F}.zip "$fallback/noaa/"
+log="$work/cached-start.log"
+: > "$log"
+"$plotter" --portrayal native --offline --size 640x400 --cache-dir "$fallback" > "$log" 2>&1 &
+plotter_pid=$!
+wait_for 'cached ENC cells at startup' grep -Eq 'Ready with [123] ENC cell\(s\)' "$log"
+window=$(timeout 10s xdotool search --sync --limit 1 --onlyvisible --name '^NOAA ENC Chartplotter')
+xdotool windowfocus --sync "$window"
+view_on_cached_chart() {
+    read_view_title || return 1
+    local scale=${view_title#* | }
+    LC_ALL=C awk -v scale="${scale% m/px}" 'BEGIN { exit !(scale > 0 && scale < 100) }'
+}
+wait_for 'a chart-scale view of the cached harbor' view_on_cached_chart
+close_plotter
+if grep -Eq 'Preprocessing |No downloaded NOAA cell available offline for US5NYCBG' "$log"; then
+    printf '%s\n' 'Chartplotter ignored its prepared charts on an offline launch with no saved view.' >&2
+    exit 1
+fi
+test ! -e "$fallback/noaa-raster-v1"
+printf '%s\n' 'Native chartplotter reused prepared ENC coverage in both offline startup cases.'

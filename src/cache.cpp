@@ -1,4 +1,5 @@
 #include "cache.hpp"
+#include "noaa.hpp"
 
 #include <zlib.h>
 
@@ -7,6 +8,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <locale>
 #include <span>
 #include <stdexcept>
 #include <system_error>
@@ -22,6 +25,7 @@ constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'}
 constexpr std::size_t maxCacheBytes = 512ULL * 1024 * 1024;
 constexpr std::size_t maxNameBytes = 1024;
 constexpr std::size_t maxTiles = 250'000;
+constexpr auto sessionMagic = "NOAA-INTERACTIVE-VIEW-1";
 
 static_assert(std::endian::native == std::endian::little);
 static_assert(std::numeric_limits<double>::is_iec559 && std::numeric_limits<float>::is_iec559);
@@ -104,9 +108,9 @@ public:
             parent = ".";
         }
         fs::create_directories(parent);
-        auto pattern = (parent / ".enc-mesh-XXXXXX").string();
+        auto pattern = (parent / ".chart-cache-XXXXXX").string();
         if (mkdtemp(pattern.data()) == nullptr) {
-            throw std::system_error(errno, std::generic_category(), "Create ENC render cache staging directory");
+            throw std::system_error(errno, std::generic_category(), "Create chart cache staging directory");
         }
         staging_ = pattern;
     }
@@ -119,7 +123,7 @@ public:
         fs::remove_all(staging_, error);
     }
 
-    [[nodiscard]] fs::path file() const { return staging_ / "mesh"; }
+    [[nodiscard]] fs::path file() const { return staging_ / "data"; }
 
     void publish() const { fs::rename(file(), destination_); }
 
@@ -193,6 +197,11 @@ bool validVertices(std::span<const Vertex> vertices) {
     return true;
 }
 
+bool validView(const View& view) {
+    return std::isfinite(view.metersPerPixel) && view.metersPerPixel > 0.0 && view.metersPerPixel <= worldWidth &&
+           std::abs(view.center.x) <= worldWidth * 0.5 && std::abs(view.center.y) <= worldWidth * 0.5;
+}
+
 } // namespace
 
 Chart readCache(const fs::path& path) {
@@ -258,6 +267,52 @@ void writeCache(const fs::path& path, const Chart& chart) {
         writer.write(geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex));
     }
     writer.finish();
+    publication.publish();
+}
+
+std::optional<NoaaSession> readNoaaSession(const fs::path& cacheDirectory) {
+    const auto path = cacheDirectory / "last-noaa-view";
+    std::error_code error;
+    if (!fs::is_regular_file(fs::symlink_status(path, error)) ||
+        fs::file_size(path, error) > 1024 || error) {
+        return std::nullopt;
+    }
+    std::ifstream input(path);
+    input.imbue(std::locale::classic());
+    NoaaSession session;
+    auto& view = session.view;
+    std::string format;
+    std::size_t count{};
+    if (!(input >> format >> view.center.x >> view.center.y >> view.metersPerPixel >> count) ||
+        format != sessionMagic || !validView(view) || count == 0 || count > maxNoaaSessionCells) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        std::string cell;
+        if (!(input >> cell)) return std::nullopt;
+        try {
+            session.cells.push_back(normalizeNoaaCell(cell));
+        } catch (const std::runtime_error&) {
+            return std::nullopt;
+        }
+    }
+    if (input >> format || input.bad()) return std::nullopt;
+    return session;
+}
+
+void writeNoaaSession(const fs::path& cacheDirectory, const NoaaSession& session) {
+    if (!validView(session.view) || session.cells.empty() || session.cells.size() > maxNoaaSessionCells) {
+        throw std::runtime_error("Invalid NOAA session view or cell count");
+    }
+    Publication publication(cacheDirectory / "last-noaa-view");
+    std::ofstream output(publication.file());
+    output.imbue(std::locale::classic());
+    output.exceptions(std::ios::badbit | std::ios::failbit);
+    const auto& view = session.view;
+    output << sessionMagic << '\n' << std::setprecision(std::numeric_limits<double>::max_digits10)
+           << view.center.x << ' ' << view.center.y << ' ' << view.metersPerPixel << ' ' << session.cells.size() << '\n';
+    for (const auto& cell : session.cells) output << normalizeNoaaCell(cell) << '\n';
+    output.close();
     publication.publish();
 }
 

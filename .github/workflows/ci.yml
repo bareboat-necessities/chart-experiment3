@@ -87,12 +87,15 @@ jobs:
             --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/cold.log"
           grep -Fq 'Preprocessing US5BOSCD.000' "$work_dir/cold.log"
           env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
-            --offline --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/warm.log"
+            --offline --symbols traditional --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/warm.log"
           grep -Fq 'Ready' "$work_dir/warm.log"
           if grep -Fq 'Preprocessing US5BOSCD.000' "$work_dir/warm.log"; then
             printf '%s\n' 'The offline run rebuilt the prepared chart.' >&2
             exit 1
           fi
+          env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
+            --offline --symbols simplified --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/simplified.log"
+          grep -Fq 'Preprocessing US5BOSCD.000' "$work_dir/simplified.log"
 
           export XDG_RUNTIME_DIR="$work_dir/runtime"
           mkdir -m 700 "$XDG_RUNTIME_DIR"

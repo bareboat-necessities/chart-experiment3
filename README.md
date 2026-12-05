@@ -77,7 +77,9 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 
 `--area` takes west, south, east and north in decimal degrees. The viewer looks up overlapping cell coverage in the NOAA product catalog and starts fitted to that box. Charts appear as they finish preparing, and you can pan or zoom during loading. The catalog and finished cells remain cached if you close the window during preparation. Add `--prepare-only` to cache an area without a desktop, or `--refresh` to fetch a fresh catalog and chart updates.
 
-While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Moving to a new view reprioritizes the queues. Downloaded ZIPs and prepared meshes remain on disk for later visits. `--offline` uses the cached catalog and ENC cells. Local-only imports and batch snapshots use the supplied inputs.
+While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Moving to a new view reprioritizes the queues. Downloaded ZIPs and prepared meshes remain on disk for later visits.
+
+Launch without `--area`, `--cell`, `--view`, or a local input to restore the last native NOAA view and zoom. `--offline` reopens its cached cells and prepared meshes. Supplied chart locations override the saved view. Local-only imports and batch snapshots use the supplied inputs.
 
 ## Chart portrayal
 
@@ -92,7 +94,7 @@ The native renderer builds the [Experiment 2 portrayal engine at revision `6944c
 | Setting | Effect |
 | --- | --- |
 | `--palette day\|dusk\|night` | Select the IHO palette. |
-| `--symbols traditional\|simplified` | Select the buoy and beacon artwork. |
+| `--symbols traditional\|simplified` | Select buoy and beacon artwork. Traditional is the default. |
 | `--boundaries symbolized\|plain` | Select the area boundary style. |
 | `--safety-depth M` and `--safety-contour M` | Set the sounding and contour thresholds. |
 | `--shallow-contour M`, `--deep-contour M` and `--depth-shades 2\|4` | Set the depth shading. |
