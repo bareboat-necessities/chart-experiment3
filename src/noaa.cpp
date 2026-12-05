@@ -70,7 +70,8 @@ int cancelDownload(void* request, curl_off_t, curl_off_t, curl_off_t, curl_off_t
     return static_cast<const std::stop_token*>(request)->stop_requested() ? 1 : 0;
 }
 
-void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_t limit, std::stop_token stop) {
+void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_t limit, std::stop_token stop,
+               long timeoutSeconds = 300) {
     if (stop.stop_requested()) {
         throw std::runtime_error("NOAA download canceled");
     }
@@ -98,7 +99,7 @@ void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_
     curl_easy_setopt(transfer.get(), CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(transfer.get(), CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(transfer.get(), CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(transfer.get(), CURLOPT_TIMEOUT, 300L);
+    curl_easy_setopt(transfer.get(), CURLOPT_TIMEOUT, timeoutSeconds);
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_LIMIT, 512L);
     curl_easy_setopt(transfer.get(), CURLOPT_NOSIGNAL, 1L);
@@ -226,6 +227,12 @@ fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refre
 
 void downloadNoaaCatalogXml(const fs::path& destination, std::stop_token stop) {
     fetchNoaa("https://www.charts.noaa.gov/ENCs/ENCProdCat_19115.xml", destination, maxCatalogBytes, stop);
+}
+
+void downloadNoaaDisplayImage(std::string_view query, const fs::path& destination, std::stop_token stop) {
+    constexpr std::string_view endpoint = "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/"
+                                          "MapServer/exts/MaritimeChartService/WMSServer?";
+    fetchNoaa(std::string(endpoint).append(query), destination, maxNoaaDisplayImageBytes, stop, 30L);
 }
 
 std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir, std::stop_token stop) {

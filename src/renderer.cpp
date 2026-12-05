@@ -2,6 +2,9 @@
 
 #include "chart_frag_spv.hpp"
 #include "chart_vert_spv.hpp"
+#include "raster.hpp"
+#include "raster_frag_spv.hpp"
+#include "raster_vert_spv.hpp"
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -24,7 +27,8 @@ constexpr auto waitForever = std::numeric_limits<std::uint64_t>::max();
 constexpr std::size_t framesInFlight = 2;
 constexpr VkDeviceSize pageBytes = 8U * 1024 * 1024;
 constexpr VkDeviceSize cacheBudget = 128U * 1024 * 1024;
-constexpr double symbolMargin = 64.0;
+constexpr double symbolMargin = 96.0;
+constexpr VkFormat rasterFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
 void check(VkResult result, const char* operation) {
     if (result != VK_SUCCESS) {
@@ -165,6 +169,30 @@ struct Buffer {
     }
 };
 
+struct RasterTexture {
+    VkDevice device;
+    VkImage image{};
+    VkDeviceMemory memory{};
+    VkImageView view{};
+    VkDescriptorPool descriptors{};
+    VkDescriptorSet descriptor{};
+    VkExtent2D extent{};
+    Bounds bounds;
+    Buffer staging;
+    std::uint64_t uploadSerial{};
+    std::uint64_t lastUse{};
+
+    explicit RasterTexture(VkDevice owner) : device(owner) {}
+    RasterTexture(const RasterTexture&) = delete;
+    RasterTexture& operator=(const RasterTexture&) = delete;
+    ~RasterTexture() {
+        vkDestroyDescriptorPool(device, descriptors, nullptr);
+        vkDestroyImageView(device, view, nullptr);
+        vkDestroyImage(device, image, nullptr);
+        vkFreeMemory(device, memory, nullptr);
+    }
+};
+
 struct Shader {
     VkDevice device;
     VkShaderModule module{};
@@ -229,7 +257,13 @@ struct ChartTransform {
     std::array<float, 2> pixelToClip;
 };
 
+struct RasterTransform {
+    std::array<float, 2> topLeft;
+    std::array<float, 2> bottomRight;
+};
+
 static_assert(sizeof(ChartTransform) == 24);
+static_assert(sizeof(RasterTransform) == 16);
 
 } // namespace
 
@@ -240,6 +274,8 @@ public:
 
     void initialize();
     void addChart(const Chart& chart);
+    void setRaster(const Raster& raster);
+    void clearRaster();
     bool draw(View view);
     void resize() { swapchainDirty_ = true; }
     [[nodiscard]] std::string deviceName() const { return deviceProperties_.deviceName; }
@@ -249,7 +285,9 @@ private:
     void selectDevice();
     void createDevice();
     void createFrames();
+    void createRasterResources();
     void createPipeline(VkFormat format);
+    void createDrawPipeline(VkFormat format, bool textured, VkPipeline& output) const;
     void destroyImages();
     bool recreateSwapchain(int width, int height);
     void createImages();
@@ -261,6 +299,9 @@ private:
     ResidentTile uploadTile(const Tile& tile);
     void releaseUnusedPages();
     void recordUploads(Frame& frame);
+    void releaseCompletedRasters();
+    void uploadRaster(VkCommandBuffer commands);
+    void recordRaster(VkCommandBuffer commands, View view, double scaleX, double scaleY) const;
     void recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                      int width, int height) const;
 
@@ -284,6 +325,13 @@ private:
     VkPipelineLayout pipelineLayout_{};
     VkRenderPass renderPass_{};
     VkPipeline pipeline_{};
+    VkSampler rasterSampler_{};
+    VkDescriptorSetLayout rasterDescriptors_{};
+    VkPipelineLayout rasterLayout_{};
+    VkPipeline rasterPipeline_{};
+    std::unique_ptr<RasterTexture> pendingRaster_;
+    std::unique_ptr<RasterTexture> activeRaster_;
+    std::vector<std::unique_ptr<RasterTexture>> retiredRasters_;
     std::vector<SwapImage> images_;
     bool swapchainDirty_{true};
     std::vector<VisibleTile> visible_;
@@ -301,8 +349,15 @@ Renderer::Impl::~Impl() {
         vkDeviceWaitIdle(device_);
         destroyImages();
         vkDestroyPipeline(device_, pipeline_, nullptr);
+        vkDestroyPipeline(device_, rasterPipeline_, nullptr);
         vkDestroyRenderPass(device_, renderPass_, nullptr);
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
+        vkDestroyPipelineLayout(device_, rasterLayout_, nullptr);
+        pendingRaster_.reset();
+        activeRaster_.reset();
+        retiredRasters_.clear();
+        vkDestroyDescriptorSetLayout(device_, rasterDescriptors_, nullptr);
+        vkDestroySampler(device_, rasterSampler_, nullptr);
         pages_.clear();
         for (auto& frame : frames_) {
             frame.staging.reset();
@@ -323,6 +378,7 @@ void Renderer::Impl::initialize() {
     selectDevice();
     createDevice();
     createFrames();
+    createRasterResources();
 }
 
 void Renderer::Impl::addChart(const Chart& chart) {
@@ -468,10 +524,39 @@ void Renderer::Impl::createFrames() {
     check(vkCreatePipelineLayout(device_, &layout, nullptr, &pipelineLayout_), "Vulkan pipeline layout creation");
 }
 
+void Renderer::Impl::createRasterResources() {
+    auto sampler = vkInfo<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+    sampler.magFilter = VK_FILTER_LINEAR;
+    sampler.minFilter = VK_FILTER_LINEAR;
+    sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    check(vkCreateSampler(device_, &sampler, nullptr, &rasterSampler_), "Vulkan chart texture sampler creation");
+
+    const VkDescriptorSetLayoutBinding textureBinding{
+        0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    auto descriptors = vkInfo<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    descriptors.bindingCount = 1;
+    descriptors.pBindings = &textureBinding;
+    check(vkCreateDescriptorSetLayout(device_, &descriptors, nullptr, &rasterDescriptors_),
+          "Vulkan chart texture descriptor layout creation");
+
+    const VkPushConstantRange pushConstants{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(RasterTransform)};
+    auto layout = vkInfo<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    layout.setLayoutCount = 1;
+    layout.pSetLayouts = &rasterDescriptors_;
+    layout.pushConstantRangeCount = 1;
+    layout.pPushConstantRanges = &pushConstants;
+    check(vkCreatePipelineLayout(device_, &layout, nullptr, &rasterLayout_),
+          "Vulkan chart texture pipeline layout creation");
+}
+
 void Renderer::Impl::createPipeline(VkFormat format) {
     vkDestroyPipeline(device_, pipeline_, nullptr);
+    vkDestroyPipeline(device_, rasterPipeline_, nullptr);
     vkDestroyRenderPass(device_, renderPass_, nullptr);
     pipeline_ = {};
+    rasterPipeline_ = {};
     renderPass_ = {};
 
     VkAttachmentDescription colorAttachment{};
@@ -500,9 +585,16 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     renderPass.dependencyCount = 1;
     renderPass.pDependencies = &dependency;
     check(vkCreateRenderPass(device_, &renderPass, nullptr, &renderPass_), "Vulkan chart render pass creation");
+    createDrawPipeline(format, false, pipeline_);
+    if (pendingRaster_ || activeRaster_) {
+        createDrawPipeline(format, true, rasterPipeline_);
+    }
+}
 
-    const Shader vertex(device_, chart_vert_spv);
-    const Shader fragment(device_, chart_frag_spv);
+void Renderer::Impl::createDrawPipeline(VkFormat format, bool textured, VkPipeline& output) const {
+    using Words = std::span<const std::uint32_t>;
+    const Shader vertex(device_, textured ? Words(raster_vert_spv) : Words(chart_vert_spv));
+    const Shader fragment(device_, textured ? Words(raster_frag_spv) : Words(chart_frag_spv));
     const VkBool32 srgb = srgbFormat(format);
     const VkSpecializationMapEntry map{0, 0, sizeof(srgb)};
     const VkSpecializationInfo specialization{1, &map, sizeof(srgb), &srgb};
@@ -511,11 +603,12 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vertex.module;
     stages[0].pName = "main";
-    stages[0].pSpecializationInfo = &specialization;
+    stages[0].pSpecializationInfo = textured ? nullptr : &specialization;
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment.module;
     stages[1].pName = "main";
+    stages[1].pSpecializationInfo = textured ? &specialization : nullptr;
 
     const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
     const std::array<VkVertexInputAttributeDescription, 3> attributes{{
@@ -525,13 +618,15 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     }};
     auto vertexInput = vkInfo<VkPipelineVertexInputStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
-    vertexInput.vertexBindingDescriptionCount = 1;
-    vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
-    vertexInput.pVertexAttributeDescriptions = attributes.data();
+    if (!textured) {
+        vertexInput.vertexBindingDescriptionCount = 1;
+        vertexInput.pVertexBindingDescriptions = &binding;
+        vertexInput.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
+        vertexInput.pVertexAttributeDescriptions = attributes.data();
+    }
     auto assembly = vkInfo<VkPipelineInputAssemblyStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    assembly.topology = textured ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     auto viewport = vkInfo<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
     viewport.viewportCount = 1;
     viewport.scissorCount = 1;
@@ -567,9 +662,9 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     pipeline.pMultisampleState = &multisample;
     pipeline.pColorBlendState = &blend;
     pipeline.pDynamicState = &dynamic;
-    pipeline.layout = pipelineLayout_;
+    pipeline.layout = textured ? rasterLayout_ : pipelineLayout_;
     pipeline.renderPass = renderPass_;
-    check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &pipeline_),
+    check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &output),
           "Vulkan chart pipeline creation");
 }
 
@@ -725,6 +820,84 @@ void Renderer::Impl::createBuffer(Buffer& buffer, VkDeviceSize capacity, bool st
     buffer.capacity = capacity;
 }
 
+void Renderer::Impl::setRaster(const Raster& raster) {
+    const auto size = static_cast<VkDeviceSize>(raster.width) * raster.height * 4;
+    const auto limit = deviceProperties_.limits.maxImageDimension2D;
+    if (!raster.bounds.valid() || raster.bounds.west == raster.bounds.east ||
+        raster.bounds.south == raster.bounds.north || raster.width == 0 || raster.height == 0 ||
+        raster.width > limit || raster.height > limit || raster.rgba.size() != size) {
+        throw std::invalid_argument("Invalid NOAA raster image");
+    }
+    auto texture = std::make_unique<RasterTexture>(device_);
+    texture->bounds = raster.bounds;
+    texture->extent = {raster.width, raster.height};
+
+    auto image = vkInfo<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.format = rasterFormat;
+    image.extent = {raster.width, raster.height, 1};
+    image.mipLevels = 1;
+    image.arrayLayers = 1;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    check(vkCreateImage(device_, &image, nullptr, &texture->image), "Vulkan chart texture creation");
+
+    VkMemoryRequirements requirements{};
+    vkGetImageMemoryRequirements(device_, texture->image, &requirements);
+    const auto type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!type) {
+        throw std::runtime_error("No usable memory type for a Vulkan chart texture");
+    }
+    auto allocate = vkInfo<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    allocate.allocationSize = requirements.size;
+    allocate.memoryTypeIndex = *type;
+    check(vkAllocateMemory(device_, &allocate, nullptr, &texture->memory), "Vulkan chart texture memory allocation");
+    check(vkBindImageMemory(device_, texture->image, texture->memory, 0), "Vulkan chart texture memory binding");
+
+    auto view = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+    view.image = texture->image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = rasterFormat;
+    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    check(vkCreateImageView(device_, &view, nullptr, &texture->view), "Vulkan chart texture view creation");
+
+    const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    auto pool = vkInfo<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+    pool.maxSets = 1;
+    pool.poolSizeCount = 1;
+    pool.pPoolSizes = &poolSize;
+    check(vkCreateDescriptorPool(device_, &pool, nullptr, &texture->descriptors),
+          "Vulkan chart texture descriptor pool creation");
+    auto set = vkInfo<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+    set.descriptorPool = texture->descriptors;
+    set.descriptorSetCount = 1;
+    set.pSetLayouts = &rasterDescriptors_;
+    check(vkAllocateDescriptorSets(device_, &set, &texture->descriptor), "Vulkan chart texture descriptor allocation");
+    const VkDescriptorImageInfo descriptor{rasterSampler_, texture->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    auto write = vkInfo<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    write.dstSet = texture->descriptor;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &descriptor;
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+
+    createBuffer(texture->staging, size, true);
+    std::memcpy(texture->staging.mapped, raster.rgba.data(), static_cast<std::size_t>(size));
+    if (renderPass_ && !rasterPipeline_) {
+        createDrawPipeline(format_, true, rasterPipeline_);
+    }
+    pendingRaster_ = std::move(texture);
+}
+
+void Renderer::Impl::clearRaster() {
+    pendingRaster_.reset();
+    if (activeRaster_) {
+        retiredRasters_.push_back(std::move(activeRaster_));
+    }
+    releaseCompletedRasters();
+}
+
 void Renderer::Impl::selectTiles(View view, int width, int height) {
     visible_.clear();
     const double halfX = (width * 0.5 + symbolMargin) * view.metersPerPixel;
@@ -849,6 +1022,81 @@ void Renderer::Impl::recordUploads(Frame& frame) {
                          0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
+void Renderer::Impl::releaseCompletedRasters() {
+    std::erase_if(retiredRasters_, [this](const auto& texture) { return texture->lastUse <= completedSerial_; });
+    if (activeRaster_ && activeRaster_->uploadSerial <= completedSerial_) {
+        activeRaster_->staging.reset();
+    }
+}
+
+void Renderer::Impl::uploadRaster(VkCommandBuffer commands) {
+    if (!pendingRaster_) {
+        return;
+    }
+    auto& texture = *pendingRaster_;
+    auto barrier = vkInfo<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = texture.image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {texture.extent.width, texture.extent.height, 1};
+    vkCmdCopyBufferToImage(commands, texture.staging.buffer, texture.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+    texture.uploadSerial = serial_;
+    if (activeRaster_) {
+        retiredRasters_.push_back(std::move(activeRaster_));
+    }
+    activeRaster_ = std::move(pendingRaster_);
+}
+
+void Renderer::Impl::recordRaster(VkCommandBuffer commands, View view, double scaleX, double scaleY) const {
+    if (!activeRaster_) {
+        return;
+    }
+    const auto& bounds = activeRaster_->bounds;
+    const double top = (bounds.north - view.center.y) * scaleY;
+    const double bottom = (bounds.south - view.center.y) * scaleY;
+    if (top >= 1.0 || bottom <= -1.0) {
+        return;
+    }
+
+    const double nearest = std::round((view.center.x - bounds.center().x) / worldWidth);
+    bool bound = false;
+    for (int copy = -1; copy <= 1; ++copy) {
+        const double shift = (nearest + copy) * worldWidth - view.center.x;
+        const double left = (bounds.west + shift) * scaleX;
+        const double right = (bounds.east + shift) * scaleX;
+        if (left >= 1.0 || right <= -1.0) {
+            continue;
+        }
+        if (!bound) {
+            vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, rasterPipeline_);
+            vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, rasterLayout_,
+                                    0, 1, &activeRaster_->descriptor, 0, nullptr);
+            bound = true;
+        }
+        const RasterTransform transform{
+            {static_cast<float>(left), static_cast<float>(top)},
+            {static_cast<float>(right), static_cast<float>(bottom)}};
+        vkCmdPushConstants(commands, rasterLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
+        vkCmdDraw(commands, 4, 1, 0, 0);
+    }
+}
+
 void Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                                  int width, int height) const {
     const VkClearValue clear{{{clearChannel(218, format_), clearChannel(226, format_),
@@ -895,6 +1143,7 @@ void Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, 
         vkCmdPushConstants(commands, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
         vkCmdDraw(commands, count, 1, draw.geometry.firstVertex, 0);
     }
+    recordRaster(commands, view, scaleX, scaleY);
     vkCmdEndRenderPass(commands);
 }
 
@@ -917,6 +1166,7 @@ bool Renderer::Impl::draw(View view) {
     auto& frame = frames_[frameIndex_];
     check(vkWaitForFences(device_, 1, &frame.ready, VK_TRUE, waitForever), "Vulkan frame fence wait");
     completedSerial_ = std::max(completedSerial_, frame.serial);
+    releaseCompletedRasters();
     std::uint32_t index{};
     const auto acquired = vkAcquireNextImageKHR(device_, swapchain_, waitForever, frame.imageAvailable,
                                                 VK_NULL_HANDLE, &index);
@@ -935,6 +1185,10 @@ bool Renderer::Impl::draw(View view) {
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(vkBeginCommandBuffer(frame.commands, &begin), "Vulkan frame command buffer begin");
     recordUploads(frame);
+    uploadRaster(frame.commands);
+    if (activeRaster_) {
+        activeRaster_->lastUse = serial_;
+    }
     recordChart(frame.commands, index, view, width, height);
     check(vkEndCommandBuffer(frame.commands), "Vulkan frame command buffer end");
     check(vkResetFences(device_, 1, &frame.ready), "Vulkan frame fence reset");
@@ -979,6 +1233,10 @@ Renderer::Renderer(SDL_Window* window) : impl_(std::make_unique<Impl>(window)) {
 Renderer::~Renderer() = default;
 
 void Renderer::addChart(const Chart& chart) { impl_->addChart(chart); }
+
+void Renderer::setRaster(const Raster& raster) { impl_->setRaster(raster); }
+
+void Renderer::clearRaster() { impl_->clearRaster(); }
 
 bool Renderer::draw(View view) { return impl_->draw(view); }
 

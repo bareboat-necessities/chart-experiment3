@@ -10,7 +10,7 @@ find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
 find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
 pkg_check_modules(CHART_DATA REQUIRED IMPORTED_TARGET
-    gdal>=3.6 geos>=3.10 libcurl libarchive libxml-2.0)
+    gdal>=3.6 geos>=3.10 libcurl libarchive libxml-2.0 cairo libpng)
 pkg_check_modules(SDL REQUIRED IMPORTED_TARGET sdl2>=2.0.18)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -19,16 +19,17 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Wpedantic)
 
 set(SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-foreach(STAGE vert frag)
-    set(SPV "${SHADER_DIR}/chart.${STAGE}.spv")
-    set(HEADER "${SHADER_DIR}/chart_${STAGE}_spv.hpp")
-    set(INPUT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/chart.${STAGE}")
+foreach(SHADER chart.vert chart.frag raster.vert raster.frag)
+    string(REPLACE "." "_" SYMBOL "${SHADER}")
+    set(SPV "${SHADER_DIR}/${SHADER}.spv")
+    set(HEADER "${SHADER_DIR}/${SYMBOL}_spv.hpp")
+    set(INPUT "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${SHADER}")
     add_custom_command(
         OUTPUT "${HEADER}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${SHADER_DIR}"
         COMMAND "${GLSLANG_VALIDATOR}" -V --target-env vulkan1.0 -o "${SPV}" "${INPUT}"
         COMMAND "${CMAKE_COMMAND}" "-DINPUT=${SPV}" "-DOUTPUT=${HEADER}"
-            "-DSYMBOL=chart_${STAGE}_spv" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+            "-DSYMBOL=${SYMBOL}_spv" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake"
         DEPENDS "${INPUT}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake"
         BYPRODUCTS "${SPV}"
         VERBATIM)
@@ -36,16 +37,17 @@ foreach(STAGE vert frag)
 endforeach()
 
 add_library(chart-data STATIC
-    src/cache.cpp src/enc.cpp src/noaa.cpp src/noaa_catalog.cpp src/navigation.cpp src/charts.cpp)
+    src/cache.cpp src/enc.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
+    src/navigation.cpp src/charts.cpp)
 target_include_directories(chart-data PUBLIC src)
 target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
 
 # Bump the mesh generation when the stored format, projection or portrayal changes.
-# Keep the shipped generation so background loading reuses existing meshes.
-set(CACHE_VERSION "0bfc36646a050c60")
+set(CACHE_VERSION "s57-portrayal-2")
 target_compile_definitions(chart-data PRIVATE "CHART_CACHE_VERSION=\"${CACHE_VERSION}\"")
 
-add_executable(chartplotter src/main.cpp src/background_loader.cpp src/renderer.cpp ${SHADER_HEADERS})
+add_executable(chartplotter
+    src/main.cpp src/background_loader.cpp src/noaa_view_loader.cpp src/renderer.cpp ${SHADER_HEADERS})
 target_include_directories(chartplotter PRIVATE "${SHADER_DIR}")
 target_link_libraries(chartplotter PRIVATE chart-data Threads::Threads Vulkan::Vulkan PkgConfig::SDL)
 

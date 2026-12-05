@@ -1,0 +1,30 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+class OGRFeature;
+
+namespace chart {
+
+struct EncLabel {
+    std::string text;
+    int priority{};
+    double scaleFactor{};
+    bool besideMark{};
+};
+
+struct TextRun {
+    int x{};
+    int y{};
+    int length{};
+    std::uint8_t alpha{};
+};
+
+std::optional<EncLabel> encLabel(std::string_view layer, const OGRFeature& feature);
+std::vector<TextRun> rasterizeEncLabel(std::string_view text);
+
+} // namespace chart

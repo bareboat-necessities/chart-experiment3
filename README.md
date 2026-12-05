@@ -6,8 +6,9 @@ Chart Experiment 3 is a C++20 Vulkan chartplotter for NOAA S-57 Electronic Navig
 
 ```sh
 sudo apt update
-sudo apt install build-essential ca-certificates cmake glslang-tools ninja-build pkg-config \
-  libarchive-dev libcurl4-openssl-dev libgdal-dev libgeos-dev libsdl2-dev libssl-dev libvulkan-dev libxml2-dev \
+sudo apt install build-essential ca-certificates cmake fonts-dejavu-core glslang-tools ninja-build pkg-config \
+  libarchive-dev libcairo2-dev libcurl4-openssl-dev libgdal-dev libgeos-dev libpng-dev \
+  libsdl2-dev libssl-dev libvulkan-dev libxml2-dev \
   mesa-vulkan-drivers vulkan-tools zlib1g-dev
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -40,6 +41,9 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 # Reopen the same prepared area with no internet connection.
 ./build/chartplotter --area=-74.04,40.68,-73.99,40.71 --offline
 
+# Inspect the local ENC vector rendering.
+./build/chartplotter --area=-74.04,40.68,-73.99,40.71 --portrayal native
+
 # Download and open a Boston Harbor cell.
 ./build/chartplotter --cell US5BOSCD
 
@@ -63,6 +67,12 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 
 `--area` takes west, south, east and north in decimal degrees. The viewer looks up overlapping cell coverage in the NOAA product catalog and starts fitted to that box. Charts appear as they finish preparing, and you can pan or zoom during loading. The catalog and finished cells remain cached if you close the window during preparation. Add `--prepare-only` to cache an area without a desktop, or `--refresh` to fetch a fresh catalog and chart updates.
 
+## Chart portrayal
+
+For NOAA areas and cells, the viewer requests the [NOAA ENC Viewer's official S-52 portrayal](https://nauticalcharts.noaa.gov/data/gis-data-and-services.html#enc-display-services) for the visible extent. Requests run in the background after pan or zoom settles. Vulkan displays the downloaded image over the local chart at its geographic bounds. The cache retains each completed view by extent and pixel dimensions. With `--offline`, a cached view can be reopened at the same window size and zoom. The viewer draws local ENC vectors wherever it lacks a current official view. Local S-57 imports default to vector rendering. Pass `--portrayal noaa` to enable the NOAA display for a local import, or `--portrayal native` to use only the vector renderer.
+
+Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
+
 Keep `.001`, `.002` and other update files beside their `.000` base cell when importing extracted data. GDAL applies available updates during preprocessing. Select cell IDs from the [NOAA individual ENC list](https://charts.noaa.gov/ENCs/ENCsIndv.shtml) or download a ZIP from the [regional download page](https://charts.noaa.gov/ENCs/ENCs.shtml). NOAA publishes the [ENC User Agreement](https://charts.noaa.gov/ENCs/ENC_Agreement.shtml).
 
 For a Raspberry Pi, start with the cells that cover your area. State and district ZIPs can contain hundreds of cells. Memory usage grows with the total size of the decoded chart meshes.
@@ -73,4 +83,4 @@ Chart sources and prepared data are stored under `$XDG_CACHE_HOME/chartplotter` 
 
 Preprocessing reads S-57 features with GDAL, projects them to Web Mercator, and converts chart areas, lines and point marks into Vulkan-ready triangles. Spatial tiles keep coordinates local for precision and let the renderer skip geometry outside the current view. Changes to local sources or their numbered updates invalidate the cached meshes. Downloaded NOAA cells use the last prepared edition until you request `--refresh`. On a warm start the prepared triangles can go straight to Vulkan, and the viewer redraws when the view or window changes.
 
-The basic day portrayal includes land and shorelines, depth areas and contours, soundings, buoys, beacons, lights and hazards such as wrecks and rocks. The plotter follows the NOAA ENC ingestion and cache approach in [Chart Experiment 1](https://github.com/bareboat-necessities/chart-experiment1) and the 2D Vulkan viewer in [Chart Experiment 2](https://github.com/bareboat-necessities/chart-experiment2). Full S-52/S-101 portrayal, GPS integration and route planning are outside its scope. Use an approved navigation system for navigation.
+The local day portrayal includes coastlines and harbor structures, channel and regulated area boundaries, metric soundings, named features and berths, bridge clearances, seabed descriptions, navigation aids, light characteristics and sectors, and hazards such as wrecks and rocks. It implements a subset of the S-57 display rules. The plotter follows the NOAA ENC ingestion and cache approach in [Chart Experiment 1](https://github.com/bareboat-necessities/chart-experiment1) and the 2D Vulkan viewer in [Chart Experiment 2](https://github.com/bareboat-necessities/chart-experiment2). Use an approved navigation system for navigation.

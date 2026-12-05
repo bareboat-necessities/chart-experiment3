@@ -1,9 +1,12 @@
 #include "background_loader.hpp"
 #include "charts.hpp"
 #include "navigation.hpp"
+#include "noaa_raster.hpp"
+#include "noaa_view_loader.hpp"
 #include "renderer.hpp"
 
 #include <SDL.h>
+#include <SDL_vulkan.h>
 
 #include <charconv>
 #include <deque>
@@ -22,8 +25,11 @@ namespace {
 using chart::Navigation;
 using chart::Point;
 
+enum class Portrayal { automatic, noaa, native };
+
 struct Options {
     chart::ChartSources sources;
+    Portrayal portrayal{Portrayal::automatic};
     int width{1280};
     int height{800};
     int frames{};
@@ -35,7 +41,7 @@ struct Options {
 constexpr std::string_view usage =
     "NOAA ENC Chartplotter\n"
     "Usage: chartplotter [--area WEST,SOUTH,EAST,NORTH] [--cell CELL]...\n"
-    "                    [--cache-dir DIR] [--refresh | --offline]\n"
+    "                    [--cache-dir DIR] [--refresh | --offline] [--portrayal noaa|native]\n"
     "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N]\n"
     "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
     "\n"
@@ -43,6 +49,8 @@ constexpr std::string_view usage =
     "--area selects overlapping NOAA cells from longitude/latitude bounds in degrees.\n"
     "Charts are downloaded and prepared in the background, then shown as they become ready.\n"
     "Repeat --cell to select multiple NOAA cells. --refresh downloads their latest ZIPs.\n"
+    "NOAA inputs use the official ENC Viewer portrayal when available.\n"
+    "--portrayal native draws directly from the prepared vector meshes.\n"
     "--offline uses downloaded charts and local inputs without network access.\n"
     "--prepare-only builds the cache without opening a window.\n"
     "Drag to pan, scroll or pinch to zoom, Home to fit, F11 for fullscreen and Esc to exit.\n";
@@ -82,6 +90,15 @@ Options parse(int argc, char** argv) {
         } else if (argument == "--area" || argument.starts_with("--area=")) {
             const auto area = argument == "--area" ? next() : argument.substr(7);
             options.sources.area = chart::parseNoaaArea(area);
+        } else if (argument == "--portrayal" || argument.starts_with("--portrayal=")) {
+            const auto value = argument == "--portrayal" ? next() : argument.substr(12);
+            if (value == "noaa") {
+                options.portrayal = Portrayal::noaa;
+            } else if (value == "native") {
+                options.portrayal = Portrayal::native;
+            } else {
+                throw std::invalid_argument("--portrayal requires noaa or native");
+            }
         } else if (argument == "--refresh") {
             options.sources.refresh = true;
         } else if (argument == "--offline") {
@@ -373,6 +390,25 @@ chart::Bounds initialBounds(const std::optional<chart::NoaaArea>& area) {
     return {-halfWorld, -halfWorld, halfWorld, halfWorld};
 }
 
+struct RasterViewport {
+    chart::Bounds bounds;
+    std::uint32_t width;
+    std::uint32_t height;
+};
+
+RasterViewport rasterViewport(chart::View view, Point logical, int drawableWidth, int drawableHeight) {
+    const double halfWidth = logical.x * view.metersPerPixel * 0.5;
+    const double halfHeight = logical.y * view.metersPerPixel * 0.5;
+    const double scale = std::min({
+        1.0, static_cast<double>(chart::maxNoaaRasterEdge) / std::max(drawableWidth, drawableHeight),
+        std::sqrt(static_cast<double>(chart::maxNoaaRasterPixels) / (1.0 * drawableWidth * drawableHeight))
+    });
+    return {{view.center.x - halfWidth, view.center.y - halfHeight,
+             view.center.x + halfWidth, view.center.y + halfHeight},
+            static_cast<std::uint32_t>(std::max(1.0, std::floor(drawableWidth * scale))),
+            static_cast<std::uint32_t>(std::max(1.0, std::floor(drawableHeight * scale)))};
+}
+
 void show(const Options& options) {
     const Sdl sdl;
     int width = options.width;
@@ -396,11 +432,23 @@ void show(const Options& options) {
     chart::Renderer renderer(window.get());
     std::cout << "Vulkan device " << renderer.deviceName() << std::endl;
     chart::BackgroundLoader loader(options.sources);
+    std::optional<chart::NoaaViewLoader> noaa;
+    if (options.portrayal == Portrayal::noaa ||
+        (options.portrayal == Portrayal::automatic && options.sources.localInputs.empty())) {
+        const auto event = SDL_RegisterEvents(1);
+        if (event == static_cast<Uint32>(-1)) {
+            throw std::runtime_error("Could not register NOAA portrayal events");
+        }
+        noaa.emplace(options.sources.cacheDirectory, options.sources.offline, options.sources.refresh, event);
+    }
 
     bool running = true;
     bool dirty = true;
     bool moved = false;
     bool finished = false;
+    bool rasterPending = false;
+    bool official = false;
+    bool reportedRasterError = false;
     ChartStats stats;
     chart::LoadProgress progress;
     std::string error;
@@ -431,7 +479,7 @@ void show(const Options& options) {
         // The worker wakes this loop when a chart or progress update is ready.
         const bool visible = (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED) == 0;
         if (!dirty || !visible) {
-            if (!finished) {
+            if (!finished || rasterPending) {
                 if (SDL_WaitEventTimeout(&event, 250)) {
                     handle(event);
                 }
@@ -478,14 +526,54 @@ void show(const Options& options) {
             }
         }
 
-        if (!dirty || (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED)) {
+        if (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED) {
             continue;
         }
         const chart::View view = interaction.view();
+        if (noaa && (options.sources.area || !charts.empty())) {
+            int drawableWidth{}, drawableHeight{};
+            SDL_Vulkan_GetDrawableSize(window.get(), &drawableWidth, &drawableHeight);
+            if (drawableWidth > 0 && drawableHeight > 0) {
+                const auto [visibleBounds, imageWidth, imageHeight] =
+                    rasterViewport(view, windowSize(window.get()), drawableWidth, drawableHeight);
+                if (noaa->request(visibleBounds, imageWidth, imageHeight)) {
+                    rasterPending = true;
+                }
+            }
+            if (auto update = noaa->take()) {
+                rasterPending = false;
+                dirty = true;
+                if (update->raster) {
+                    renderer.setRaster(*update->raster);
+                    official = true;
+                    reportedRasterError = false;
+                    if (options.frames != 0) {
+                        std::cout << "Using official NOAA ENC Viewer portrayal" << std::endl;
+                    }
+                } else {
+                    if (official) {
+                        renderer.clearRaster();
+                    }
+                    official = false;
+                    if (!update->error.empty() && !reportedRasterError) {
+                        std::cerr << "NOAA portrayal unavailable: " << update->error << '\n';
+                        reportedRasterError = true;
+                    }
+                }
+            }
+        }
+        if (!dirty) {
+            continue;
+        }
         const double groundMeters = view.metersPerPixel / std::cosh(view.center.y * (2.0 * std::numbers::pi) /
                                                                     chart::worldWidth);
         std::ostringstream label;
         label << "NOAA ENC Chartplotter | " << std::setprecision(3) << groundMeters << " m/px";
+        if (rasterPending && !options.sources.offline) {
+            label << " | Loading NOAA portrayal";
+        } else if (official) {
+            label << " | NOAA S-52";
+        }
         if (!finished) {
             label << " | " << (progress.label.empty() ? "Preparing charts" : progress.label);
             if (progress.total != 0) {
@@ -499,7 +587,7 @@ void show(const Options& options) {
             SDL_SetWindowTitle(window.get(), title.c_str());
         }
         if (renderer.draw(view)) {
-            dirty = finished && options.frames != 0;
+            dirty = finished && !rasterPending && options.frames != 0;
             if (dirty && ++presented == options.frames) {
                 std::cout << "Presented " << presented << " frame(s)\n";
                 break;
@@ -508,6 +596,30 @@ void show(const Options& options) {
             // Out-of-date surfaces can briefly have zero drawable extent.
             SDL_Delay(16);
         }
+    }
+}
+
+void prepare(const Options& options) {
+    ChartStats stats;
+    std::vector<chart::Bounds> bounds;
+    chart::streamCharts(options.sources, [&](chart::Chart entry) {
+        stats.add(entry);
+        bounds.push_back(entry.bounds);
+    });
+    if (stats.cells == 0) {
+        throw std::runtime_error("No ENC charts were loaded");
+    }
+    stats.print();
+    if (options.portrayal == Portrayal::noaa) {
+        Navigation navigation;
+        const Point size{static_cast<double>(options.width), static_cast<double>(options.height)};
+        navigation.fit(options.sources.area ? initialBounds(options.sources.area) : chart::combinedBounds(bounds), size);
+        const auto [extent, width, height] = rasterViewport(navigation.view(), size, options.width, options.height);
+        if (!chart::loadNoaaRaster(extent, width, height, options.sources.cacheDirectory, options.sources.offline,
+                                  options.sources.refresh)) {
+            throw std::runtime_error("Official NOAA portrayal is unavailable for the initial view");
+        }
+        std::cout << "Prepared official NOAA ENC Viewer portrayal\n";
     }
 }
 
@@ -521,12 +633,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (options.prepareOnly) {
-            ChartStats stats;
-            chart::streamCharts(options.sources, [&](chart::Chart entry) { stats.add(entry); });
-            if (stats.cells == 0) {
-                throw std::runtime_error("No ENC charts were loaded");
-            }
-            stats.print();
+            prepare(options);
         } else {
             show(options);
         }
