@@ -23,6 +23,7 @@ class NoaaViewLoader {
 public:
     NoaaViewLoader(std::filesystem::path cache, bool offline, bool refresh, std::uint32_t wakeEvent);
     ~NoaaViewLoader() = default;
+    void cancel() { worker_.request_stop(); }
 
     bool request(Bounds bounds, std::uint32_t width, std::uint32_t height);
     std::optional<NoaaViewUpdate> take();

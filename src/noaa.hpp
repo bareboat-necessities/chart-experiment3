@@ -13,6 +13,7 @@ std::string normalizeNoaaCell(std::string_view cell);
 std::filesystem::path downloadNoaaCell(std::string_view cell, const std::filesystem::path& dir, bool refresh,
                                        std::stop_token stop = {});
 void downloadNoaaCatalogXml(const std::filesystem::path& destination, std::stop_token stop);
+void downloadPortrayalBundle(std::string_view url, const std::filesystem::path& destination, std::stop_token stop);
 inline constexpr std::uint64_t maxNoaaDisplayImageBytes = 40ULL << 20;
 void downloadNoaaDisplayImage(std::string_view query, const std::filesystem::path& destination,
                               std::stop_token stop);

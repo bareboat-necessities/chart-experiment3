@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chart.hpp"
+#include "native_portrayal_options.hpp"
 
 #include <palette.hpp>
 #include <portrayal_settings.hpp>
@@ -16,11 +17,12 @@ namespace chart {
 class CatalogueCompiler {
 public:
     CatalogueCompiler(const std::filesystem::path& cacheDirectory,
-                      const std::filesystem::path& catalogue, bool offline, ChartPalette palette);
+                      const std::filesystem::path& catalogue, bool offline, ChartPalette palette,
+                      std::stop_token stop);
     ~CatalogueCompiler();
 
     Chart compile(const std::filesystem::path& base, const PortrayalSettings& settings,
-                  std::stop_token stop = {});
+                  std::stop_token stop, const NativePortrayalOptions& portrayal);
     [[nodiscard]] std::shared_ptr<const SymbolAtlas> atlas() const;
     [[nodiscard]] std::string_view atlasDigest() const;
 

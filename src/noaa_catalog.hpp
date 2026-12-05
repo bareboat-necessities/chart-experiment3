@@ -41,9 +41,10 @@ std::vector<std::string> noaaCellsForArea(const NoaaArea& area, const std::files
 NoaaViewport noaaViewport(View view, Point logicalSize);
 std::vector<std::string> noaaCellsForViewport(const NoaaViewport& viewport, const std::filesystem::path& cacheDir,
                                              bool refresh, bool offline, std::stop_token stop = {});
-// Select viewport cells and additional coverage within 200 NM of its center, nearest first.
+// Select viewport cells and additional coverage within a radius of its center, nearest first.
 NoaaViewSelection noaaCellsForViewportAndNearby(const NoaaViewport& viewport,
                                                 const std::filesystem::path& cacheDir,
-                                                bool refresh, bool offline, std::stop_token stop = {});
+                                                bool refresh, bool offline, std::stop_token stop = {},
+                                                unsigned prefetchNm = 200);
 
 } // namespace chart

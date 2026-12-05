@@ -1,5 +1,6 @@
 #include "catalogue.hpp"
 #include "enc_signals.hpp"
+#include "noaa.hpp"
 
 #include EXPERIMENT2_ENC_HEADER
 #include <chart1_patterns.hpp>
@@ -19,6 +20,7 @@
 #include <map>
 #include <numbers>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 
@@ -33,6 +35,31 @@ void checkStop(std::stop_token stop) {
 
 constexpr double radians = std::numbers::pi / 180;
 constexpr double metresPerReferencePixel = 0.0254 / 96.0;
+
+PortrayalAtlas openAtlas(const std::filesystem::path& directory, const std::filesystem::path& catalogue,
+                         bool offline, ChartPalette palette, std::stop_token stop) {
+    try {
+        return load_portrayal_atlas(directory, catalogue, true, palette);
+    } catch (const std::runtime_error&) {
+        if (offline || !catalogue.empty()) throw;
+    }
+    checkStop(stop);
+    auto temporary = (directory / ".catalogue-XXXXXX").string();
+    if (!mkdtemp(temporary.data())) throw std::runtime_error("Cannot create IHO catalogue staging directory");
+    const auto cleanup = [](const std::string* path) {
+        std::error_code error;
+        std::filesystem::remove_all(*path, error);
+    };
+    const std::unique_ptr<const std::string, decltype(cleanup)> staging(&temporary, cleanup);
+    const auto candidate = std::filesystem::path(*staging) / "bundle.zip";
+    downloadPortrayalBundle(portrayal_catalogue_url, candidate, stop);
+    checkStop(stop);
+    auto atlas = load_portrayal_atlas(directory, candidate, true, palette);
+    const auto destination = directory / "Signed101_PC_2.1.0.zip";
+    std::filesystem::rename(candidate, destination);
+    atlas.catalogue = destination;
+    return atlas;
+}
 
 class Tiles {
 public:
@@ -302,18 +329,24 @@ void addFogLabels(EncScene& scene) {
 
 struct CatalogueCompiler::Impl {
     Impl(const std::filesystem::path& directory, const std::filesystem::path& catalogue,
-         bool offline, ChartPalette palette)
-        : engine(load_portrayal_atlas(directory / "portrayal", catalogue, offline, palette)),
+         bool offline, ChartPalette palette, std::stop_token stop)
+        : engine(openAtlas(directory / "portrayal", catalogue, offline, palette, stop)),
           pixels(std::make_shared<const SymbolAtlas>(SymbolAtlas{
-              std::move(engine.image.rgba), engine.image.width, engine.image.height, engine.colors.color("NODTA")})) {}
+              std::move(engine.image.rgba), engine.image.width, engine.image.height, engine.colors.color("NODTA")})) {
+        for (const auto& [name, symbol] : engine.symbols) {
+            if (name.starts_with("$G_") || name.starts_with("$M_")) labels.emplace(symbol.u0, symbol.v0);
+        }
+    }
 
     PortrayalAtlas engine;
     std::shared_ptr<const SymbolAtlas> pixels;
+    std::set<std::pair<float, float>> labels;
 };
 
 CatalogueCompiler::CatalogueCompiler(const std::filesystem::path& cacheDirectory,
-                                     const std::filesystem::path& catalogue, bool offline, ChartPalette palette)
-    : impl_(std::make_unique<Impl>(cacheDirectory, catalogue, offline, palette)) {}
+                                     const std::filesystem::path& catalogue, bool offline, ChartPalette palette,
+                                     std::stop_token stop)
+    : impl_(std::make_unique<Impl>(cacheDirectory, catalogue, offline, palette, stop)) {}
 
 CatalogueCompiler::~CatalogueCompiler() = default;
 
@@ -326,7 +359,7 @@ std::string_view CatalogueCompiler::atlasDigest() const {
 }
 
 Chart CatalogueCompiler::compile(const std::filesystem::path& base, const PortrayalSettings& settings,
-                                 std::stop_token stop) {
+                                 std::stop_token stop, const NativePortrayalOptions& portrayal) {
     checkStop(stop);
     auto patterns = read_chart1_patterns(impl_->engine.catalogue, settings);
     patterns.palette = impl_->engine.colors;
@@ -337,8 +370,10 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
     if (!settings.chart_one) {
         addFogLabels(scene);
     }
+    if (!portrayal.showSoundings) scene.soundings.clear();
     std::vector<SymbolInstance> symbols;
     const auto stats = portray(scene, impl_->engine, symbols, settings, settings.chart_one);
+    checkStop(stop);
     if (!layout.origin) {
         throw std::runtime_error("The catalogue compiler did not establish an ENC projection");
     }
@@ -360,7 +395,12 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
     for (std::size_t i = 0; i + 1 < scene.lines.size(); i += 2) {
         tiles.line(scene.lines[i], scene.lines[i + 1]);
     }
-    for (const auto& symbol : symbols) {
+    for (auto& symbol : symbols) {
+        if (portrayal.labelScale != 100 && impl_->labels.contains({symbol.u0, symbol.v0})) {
+            if (portrayal.labelScale == 0) continue;
+            const auto original = symbol.max_scale > 0 ? symbol.max_scale : static_cast<float>(result.compilationScale);
+            symbol.max_scale = original * (static_cast<float>(portrayal.labelScale) / 100.0F);
+        }
         tiles.symbol(symbol);
     }
     tiles.publish(scene.bounds);

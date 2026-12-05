@@ -14,12 +14,14 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <limits>
 #include <locale>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -199,6 +201,8 @@ std::string portrayalKey(const NativePortrayalOptions& portrayal, std::string_vi
         key << ':' << portrayal.date_range->first.time_since_epoch().count()
             << ',' << portrayal.date_range->last.time_since_epoch().count();
     }
+    if (portrayal.labelScale != 100) key << ":labels=" << portrayal.labelScale;
+    if (!portrayal.showSoundings) key << ":soundings=off";
     return fingerprint({}, stop, key.str());
 }
 
@@ -242,9 +246,10 @@ public:
         checkStop(stop);
         const auto cache = sources.cacheDirectory / "meshes" / CHART_CACHE_VERSION;
         try {
-            catalogue_.emplace(sources.cacheDirectory, sources.catalogue, sources.offline, sources.portrayal.palette);
+            catalogue_.emplace(sources.cacheDirectory, sources.catalogue, sources.offline, sources.portrayal.palette,
+                               stop);
         } catch (const std::exception& error) {
-            if (!sources.allowBasicPortrayal || !sources.catalogue.empty()) {
+            if (stop.stop_requested() || !sources.allowBasicPortrayal || !sources.catalogue.empty()) {
                 throw;
             }
             std::cerr << "IHO portrayal unavailable: " << error.what()
@@ -270,7 +275,7 @@ public:
         checkStop(stop);
         std::cerr << "Preprocessing " << path.filename().string() << '\n';
         if (catalogue_) {
-            auto result = catalogue_->compile(path, settingsFor(portrayal_, path), stop);
+            auto result = catalogue_->compile(path, settingsFor(portrayal_, path), stop, portrayal_);
             result.atlas = catalogue_->atlas();
             return result;
         }
@@ -474,11 +479,74 @@ struct ChartLoader::Impl {
 ChartLoader::ChartLoader() : impl_(std::make_unique<Impl>()) {}
 ChartLoader::~ChartLoader() = default;
 
-void prefetchNoaaCell(const fs::path& cacheDirectory, const std::string& cell, std::stop_token stop) {
-    const auto downloads = cacheDirectory / "noaa";
-    fs::create_directories(downloads);
-    const CacheLock lock((downloads / (cell + ".zip")).string() + ".lock", stop);
-    downloadNoaaCell(cell, downloads, false, stop);
+struct NoaaDownloads::Impl {
+    struct Result {
+        bool ready{};
+        std::exception_ptr error;
+    };
+
+    Impl(const ChartSources& sources, const std::vector<std::string>& cells, std::stop_token stop)
+        : parentStop(stop, [this] { cancellation.request_stop(); }) {
+        // Explicit refresh retains the transactional replace-after-prepare path.
+        if (sources.offline || sources.refresh || cells.empty()) return;
+        const auto directory = sources.cacheDirectory / "noaa";
+        fs::create_directories(directory);
+        results.resize(cells.size());
+        const auto count = std::min<std::size_t>(sources.downloadJobs, cells.size());
+        workers.reserve(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            workers.emplace_back([this, directory, &cells](std::stop_token workerStop) {
+                const std::stop_callback cancel(workerStop, [this] { cancellation.request_stop(); });
+                const auto token = cancellation.get_token();
+                while (!token.stop_requested()) {
+                    std::size_t index;
+                    {
+                        const std::lock_guard lock(mutex);
+                        if (next == cells.size()) return;
+                        index = next++;
+                    }
+                    std::exception_ptr error;
+                    try {
+                        const auto& cell = cells[index];
+                        const CacheLock lock((directory / (cell + ".zip")).string() + ".lock", token);
+                        downloadNoaaCell(cell, directory, false, token);
+                    } catch (...) {
+                        error = std::current_exception();
+                    }
+                    {
+                        const std::lock_guard lock(mutex);
+                        results[index] = {true, error};
+                    }
+                    changed.notify_all();
+                }
+            });
+        }
+    }
+
+    ~Impl() { cancellation.request_stop(); }
+
+    std::stop_source cancellation;
+    std::stop_callback<std::function<void()>> parentStop;
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    std::size_t next{};
+    std::vector<Result> results;
+    std::vector<std::jthread> workers;
+};
+
+NoaaDownloads::NoaaDownloads(const ChartSources& sources, const std::vector<std::string>& cells, std::stop_token stop)
+    : impl_(std::make_unique<Impl>(sources, cells, stop)) {}
+NoaaDownloads::~NoaaDownloads() = default;
+
+bool NoaaDownloads::wait(std::size_t index) {
+    const auto token = impl_->cancellation.get_token();
+    if (impl_->results.empty()) return !token.stop_requested();
+    std::unique_lock lock(impl_->mutex);
+    if (!impl_->changed.wait(lock, token, [&] { return impl_->results[index].ready; }) || token.stop_requested()) {
+        return false;
+    }
+    if (impl_->results[index].error) std::rethrow_exception(impl_->results[index].error);
+    return true;
 }
 
 bool ChartLoader::warmNoaa(const ChartSources& sources, const std::string& cell, std::stop_token stop) {
@@ -550,6 +618,7 @@ void ChartLoader::stream(const ChartSources& sources, const std::function<void(C
         attempt([&] { discoverLocal(input, local, stop); });
     }
     const std::size_t total = cells.size() + local.size();
+    NoaaDownloads downloads(sources, cells, stop);
     auto& compiler = impl_->compiler;
     if (total != 0 && !compiler && !stop.stop_requested()) {
         progress(0, total, "Preparing portrayal catalogue");
@@ -562,7 +631,9 @@ void ChartLoader::stream(const ChartSources& sources, const std::function<void(C
         }
         progress(completed, total, name);
         std::optional<Chart> result;
-        attempt([&] { result = loadNoaa(sources, *compiler, name, stop); });
+        attempt([&] {
+            if (downloads.wait(completed)) result = loadNoaa(sources, *compiler, name, stop);
+        });
         if (result && !stop.stop_requested()) {
             onChart(std::move(*result));
         }

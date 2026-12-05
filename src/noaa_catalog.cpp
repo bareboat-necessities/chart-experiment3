@@ -32,7 +32,6 @@ constexpr std::size_t maxViewportCells = 32;
 constexpr double radians = 0.017453292519943295;
 constexpr double meanEarthRadius = 6'371'008.8;
 constexpr double metresPerNauticalMile = 1'852.0;
-constexpr double prefetchAngularRadius = 200 * metresPerNauticalMile / meanEarthRadius;
 
 struct Record {
     std::string cell;
@@ -449,18 +448,19 @@ std::vector<std::string> visibleCells(const NoaaViewport& viewport, Bounds bound
 
 NoaaViewSelection nearestCells(Point center, const std::vector<Record>& records,
                                const std::vector<std::string>& visible, const fs::path& downloadDir,
-                               bool offline, std::stop_token stop) {
+                               bool offline, std::stop_token stop, unsigned prefetchNm) {
     const std::set<std::string_view> visibleIds(visible.begin(), visible.end());
     const double sine = std::sin(center.y * radians);
     const double cosine = std::cos(center.y * radians);
-    const double limit = std::cos(prefetchAngularRadius);
+    const double angularRadius = prefetchNm * metresPerNauticalMile / meanEarthRadius;
+    const double limit = std::cos(angularRadius);
     std::map<std::string_view, double> distances;
     for (const auto& record : records) {
         checkStop(stop);
         const auto& bounds = record.coverage;
         const bool onScreen = visibleIds.contains(record.cell);
-        if (!onScreen &&
-            std::max(bounds.south - center.y, center.y - bounds.north) * radians > prefetchAngularRadius) {
+        if (!onScreen && (prefetchNm == 0 ||
+            std::max(bounds.south - center.y, center.y - bounds.north) * radians > angularRadius)) {
             continue;
         }
         // The nearest longitude is on the nearest world copy of the rectangle.
@@ -494,7 +494,7 @@ NoaaViewSelection nearestCells(Point center, const std::vector<Record>& records,
         checkStop(stop);
         if (selection.visible.size() < maxViewportCells && visibleIds.contains(cell)) {
             selection.visible.emplace_back(cell);
-        } else if (-negativeCosineDistance >= limit &&
+        } else if (prefetchNm != 0 && -negativeCosineDistance >= limit &&
                    (!offline || fs::is_regular_file(downloadDir / (std::string(cell) + ".zip")))) {
             selection.nearby.emplace_back(cell);
         }
@@ -566,13 +566,14 @@ std::vector<std::string> noaaCellsForViewport(const NoaaViewport& viewport, cons
 }
 
 NoaaViewSelection noaaCellsForViewportAndNearby(const NoaaViewport& viewport, const fs::path& cacheDir,
-                                                bool refresh, bool offline, std::stop_token stop) {
+                                                bool refresh, bool offline, std::stop_token stop,
+                                                unsigned prefetchNm) {
     const auto bounds = areaBounds(viewport.area);
     const auto downloads = cacheDir / "noaa";
     const auto records = openCatalog(downloads, refresh, offline, stop);
     const auto visible = visibleCells(viewport, bounds, records, downloads, offline, stop);
     const auto center = viewport.center ? Point{viewport.center->first, viewport.center->second} : bounds.center();
-    return nearestCells(center, records, visible, downloads, offline, stop);
+    return nearestCells(center, records, visible, downloads, offline, stop, prefetchNm);
 }
 
 } // namespace chart

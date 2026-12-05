@@ -95,6 +95,8 @@ The native renderer builds the [Experiment 2 portrayal engine at revision `6944c
 | --- | --- |
 | `--palette day\|dusk\|night` | Select the IHO palette. |
 | `--symbols traditional\|simplified` | Select buoy and beacon artwork. Traditional is the default. |
+| `--label-scale PERCENT` | Bring chart text in at closer zoom levels. Defaults to 100. Use 50 for half the normal scale denominator or 0 to hide atlas text. |
+| `--soundings on\|off` | Show depth soundings. Defaults to on. |
 | `--boundaries symbolized\|plain` | Select the area boundary style. |
 | `--safety-depth M` and `--safety-contour M` | Set the sounding and contour thresholds. |
 | `--shallow-contour M`, `--deep-contour M` and `--depth-shades 2\|4` | Set the depth shading. |
@@ -107,6 +109,24 @@ For a local symbology fixture, open the IHO [corrected S-57 ECDIS Chart 1 archiv
 Keep `.001`, `.002` and other update files beside their `.000` base cell when importing extracted data. GDAL applies available updates during preprocessing. Select cell IDs from the [NOAA individual ENC list](https://charts.noaa.gov/ENCs/ENCsIndv.shtml) or download a ZIP from the [regional download page](https://charts.noaa.gov/ENCs/ENCs.shtml). NOAA publishes the [ENC User Agreement](https://charts.noaa.gov/ENCs/ENC_Agreement.shtml).
 
 For a Raspberry Pi, start with the cells that cover your area. State and district ZIPs can contain hundreds of cells. Memory usage grows with the total size of the decoded chart meshes.
+
+## Performance controls
+
+| Option | Effect |
+| --- | --- |
+| `--msaa 1\|2\|4` | Limit Vulkan multisampling. Defaults to 4 where supported. Setting 1 uses less attachment memory and keeps atlas glyph filtering active. |
+| `--gpu-cache-mib MIB` | Target size of the Vulkan geometry cache. Defaults to 128 MiB. Geometry needed by the current view or in-flight frames can exceed the target. |
+| `--download-jobs COUNT` | Concurrent downloads for missing NOAA cells, from 1 to 8. Defaults to 4. Cells are still prepared in priority order. |
+| `--prefetch-nm RADIUS` | Radius for nearby downloads and preprocessing. Defaults to 200 NM. Set 0 to fetch only cells needed by the visible view. |
+| `--profile` | Print average Vulkan frame times and draw counts, peak geometry, staging and multisample allocations, and the device wait time at shutdown. Reports GPU render time when the queue supports timestamps. |
+
+For example, to benchmark a cached area at a fixed window size:
+
+```sh
+chartplotter --offline --cell US5BOSCD --size 1280x800 --frames 120 --profile
+```
+
+HTTP compression is requested whenever the server supports it. NOAA ENC ZIP archives already contain compressed data.
 
 Chart sources and prepared data are stored under `$XDG_CACHE_HOME/chartplotter` or `~/.cache/chartplotter`. Use `--cache-dir DIR` to choose a location. Keep the same directory when reopening a chart offline. Use `--size WIDTHxHEIGHT` to set the initial window size.
 

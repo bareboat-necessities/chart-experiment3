@@ -10,8 +10,10 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <iostream>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -24,8 +26,8 @@ namespace {
 
 constexpr auto waitForever = std::numeric_limits<std::uint64_t>::max();
 constexpr std::size_t framesInFlight = 2;
-constexpr VkDeviceSize pageBytes = 8U * 1024 * 1024;
-constexpr VkDeviceSize cacheBudget = 128U * 1024 * 1024;
+constexpr VkDeviceSize mebibyte = 1024U * 1024;
+constexpr VkDeviceSize pageBytes = 2 * mebibyte;
 constexpr double symbolMargin = 96.0;
 constexpr VkFormat textureFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
@@ -254,11 +256,24 @@ struct Frame {
 struct SwapImage {
     VkImage image{};
     VkImageView view{};
-    VkImage multisampleImage{};
-    VkDeviceMemory multisampleMemory{};
-    VkImageView multisampleView{};
     VkFramebuffer framebuffer{};
     VkSemaphore presentReady{};
+};
+
+struct MultisampleColor {
+    VkImage image{};
+    VkDeviceMemory memory{};
+    VkImageView view{};
+    VkDeviceSize bytes{};
+};
+
+using Clock = std::chrono::steady_clock;
+double millis(Clock::duration duration) { return std::chrono::duration<double, std::milli>(duration).count(); }
+
+struct Profile {
+    std::size_t frames{}, draws{}, gpuFrames{};
+    double cpu{}, wait{}, tiles{}, record{}, present{}, gpu{};
+    VkDeviceSize geometry{}, staging{}, multisample{};
 };
 
 struct OrderedChart {
@@ -285,7 +300,7 @@ static_assert(sizeof(RasterTransform) == 16);
 
 class Renderer::Impl {
 public:
-    explicit Impl(SDL_Window* window) : window_(window) {}
+    Impl(SDL_Window* window, RendererOptions options) : window_(window), options_(options) {}
     ~Impl();
 
     void initialize();
@@ -311,8 +326,8 @@ private:
     [[nodiscard]] VkSampleCountFlagBits sampleCount(VkFormat format, VkExtent2D extent) const;
     void createPipeline(VkFormat format);
     void createDrawPipeline(VkFormat format, bool rasterOverlay, VkPipeline& output) const;
-    bool createMultisampleImage(SwapImage& entry);
-    void destroyMultisampleImage(SwapImage& entry);
+    bool createMultisampleImage();
+    void destroyMultisampleImage();
     void destroyImages();
     bool recreateSwapchain(int width, int height);
     void createImages();
@@ -330,12 +345,18 @@ private:
     void uploadTexture(VkCommandBuffer commands, Texture& texture) const;
     void uploadRaster(VkCommandBuffer commands);
     void recordRaster(VkCommandBuffer commands, View view, double scaleX, double scaleY) const;
-    void recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
-                     int width, int height) const;
+    std::size_t recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
+                            int width, int height) const;
+    void readGpuTime(std::size_t frame);
+    void printProfile(double idleTime);
     void recordPresentation(VkCommandBuffer commands, VkImage image, bool capture) const;
     void completeSnapshot(const Frame& frame, View view, int width, int height);
 
     SDL_Window* window_;
+    RendererOptions options_;
+    Profile profile_;
+    VkQueryPool timestamps_{};
+    std::uint32_t timestampBits_{};
     std::vector<OrderedChart> charts_;
     VkInstance instance_{};
     VkSurfaceKHR surface_{};
@@ -371,8 +392,11 @@ private:
     std::unique_ptr<Texture> activeRaster_;
     std::vector<std::unique_ptr<Texture>> retiredTextures_;
     std::vector<SwapImage> images_;
+    MultisampleColor multisampleColor_;
     bool swapchainDirty_{true};
     std::vector<VisibleTile> visible_;
+    std::optional<View> selectedView_;
+    int selectedWidth_{}, selectedHeight_{};
     std::vector<std::unique_ptr<Page>> pages_;
     std::unordered_map<const Tile*, ResidentTile> resident_;
     std::vector<Upload> uploads_;
@@ -384,7 +408,10 @@ private:
 
 Renderer::Impl::~Impl() {
     if (device_) {
+        const auto start = Clock::now();
         vkDeviceWaitIdle(device_);
+        if (options_.profile) printProfile(millis(Clock::now() - start));
+        vkDestroyQueryPool(device_, timestamps_, nullptr);
         destroyImages();
         vkDestroyPipeline(device_, pipeline_, nullptr);
         vkDestroyPipeline(device_, rasterPipeline_, nullptr);
@@ -417,11 +444,25 @@ void Renderer::Impl::initialize() {
     createInstance();
     selectDevice();
     createDevice();
+    if (options_.profile) {
+        std::uint32_t count{};
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_, &count, families.data());
+        timestampBits_ = families[queues_.graphics].timestampValidBits;
+        if (timestampBits_) {
+            auto queries = vkInfo<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+            queries.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            queries.queryCount = 2 * framesInFlight;
+            check(vkCreateQueryPool(device_, &queries, nullptr, &timestamps_), "Vulkan profiling query pool creation");
+        }
+    }
     createFrames();
     createTextureResources();
 }
 
 void Renderer::Impl::addChart(const Chart& chart) {
+    selectedView_.reset();
     if (chart.atlas && !symbolAtlasLoaded_) {
         auto texture = createTexture({chart.atlas->width, chart.atlas->height}, chart.atlas->rgba);
         retiredTextures_.push_back(std::move(symbolTexture_));
@@ -454,6 +495,7 @@ void Renderer::Impl::removeChart(const Chart& chart) {
     // The last draw has already copied any upload spans into a staging buffer.
     // Keep GPU pages alive until their submission serial completes.
     visible_.clear();
+    selectedView_.reset();
     uploads_.clear();
     uploadBytes_ = 0;
     for (const auto& tile : chart.tiles) {
@@ -634,7 +676,7 @@ VkSampleCountFlagBits Renderer::Impl::sampleCount(VkFormat format, VkExtent2D ex
     }
     const auto supported = properties.sampleCounts & deviceProperties_.limits.framebufferColorSampleCounts;
     for (const auto count : {VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT}) {
-        if (supported & count) {
+        if (static_cast<unsigned>(count) <= options_.samples && (supported & count)) {
             return count;
         }
     }
@@ -675,10 +717,13 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorReference;
     subpass.pResolveAttachments = multisampled ? &resolveReference : nullptr;
+    // All chart passes use the same graphics queue and share one transient
+    // color attachment. Order its writes across frames before clearing it again.
     const VkSubpassDependency dependency{
         VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_DEPENDENCY_BY_REGION_BIT};
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        multisampled ? VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT} : 0U,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, 0};
     auto renderPass = vkInfo<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
     renderPass.attachmentCount = multisampled ? 2U : 1U;
     renderPass.pAttachments = attachments.data();
@@ -776,10 +821,10 @@ void Renderer::Impl::destroyImages() {
     for (auto& image : images_) {
         vkDestroySemaphore(device_, image.presentReady, nullptr);
         vkDestroyFramebuffer(device_, image.framebuffer, nullptr);
-        destroyMultisampleImage(image);
         vkDestroyImageView(device_, image.view, nullptr);
     }
     images_.clear();
+    destroyMultisampleImage();
     vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = {};
 }
@@ -854,7 +899,7 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
     return true;
 }
 
-bool Renderer::Impl::createMultisampleImage(SwapImage& entry) {
+bool Renderer::Impl::createMultisampleImage() {
     const auto available = [](VkResult result, const char* operation) {
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
             return false;
@@ -877,10 +922,10 @@ bool Renderer::Impl::createMultisampleImage(SwapImage& entry) {
                    "Vulkan multisample chart image creation")) {
         return false;
     }
-    entry.multisampleImage = multisampleImage;
+    multisampleColor_.image = multisampleImage;
 
     VkMemoryRequirements requirements{};
-    vkGetImageMemoryRequirements(device_, entry.multisampleImage, &requirements);
+    vkGetImageMemoryRequirements(device_, multisampleColor_.image, &requirements);
     auto type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                                         VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
     if (!type) {
@@ -897,14 +942,15 @@ bool Renderer::Impl::createMultisampleImage(SwapImage& entry) {
                    "Vulkan multisample chart allocation")) {
         return false;
     }
-    entry.multisampleMemory = multisampleMemory;
-    if (!available(vkBindImageMemory(device_, entry.multisampleImage, entry.multisampleMemory, 0),
+    multisampleColor_.memory = multisampleMemory;
+    multisampleColor_.bytes = requirements.size;
+    if (!available(vkBindImageMemory(device_, multisampleColor_.image, multisampleColor_.memory, 0),
                    "Vulkan multisample chart memory binding")) {
         return false;
     }
 
     auto view = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-    view.image = entry.multisampleImage;
+    view.image = multisampleColor_.image;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view.format = format_;
     view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -913,17 +959,15 @@ bool Renderer::Impl::createMultisampleImage(SwapImage& entry) {
                    "Vulkan multisample chart image view creation")) {
         return false;
     }
-    entry.multisampleView = multisampleView;
+    multisampleColor_.view = multisampleView;
     return true;
 }
 
-void Renderer::Impl::destroyMultisampleImage(SwapImage& entry) {
-    vkDestroyImageView(device_, entry.multisampleView, nullptr);
-    vkDestroyImage(device_, entry.multisampleImage, nullptr);
-    vkFreeMemory(device_, entry.multisampleMemory, nullptr);
-    entry.multisampleView = {};
-    entry.multisampleImage = {};
-    entry.multisampleMemory = {};
+void Renderer::Impl::destroyMultisampleImage() {
+    vkDestroyImageView(device_, multisampleColor_.view, nullptr);
+    vkDestroyImage(device_, multisampleColor_.image, nullptr);
+    vkFreeMemory(device_, multisampleColor_.memory, nullptr);
+    multisampleColor_ = {};
 }
 
 void Renderer::Impl::createImages() {
@@ -931,11 +975,8 @@ void Renderer::Impl::createImages() {
         return vkGetSwapchainImagesKHR(device_, swapchain_, count, values);
     }, "Vulkan swapchain image query");
     images_.resize(handles.size());
-    if (samples_ != VK_SAMPLE_COUNT_1_BIT &&
-        !std::ranges::all_of(images_, [this](SwapImage& entry) { return createMultisampleImage(entry); })) {
-        for (auto& entry : images_) {
-            destroyMultisampleImage(entry);
-        }
+    if (samples_ != VK_SAMPLE_COUNT_1_BIT && !createMultisampleImage()) {
+        destroyMultisampleImage();
         samples_ = VK_SAMPLE_COUNT_1_BIT;
         createPipeline(format_);
     }
@@ -949,7 +990,7 @@ void Renderer::Impl::createImages() {
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(vkCreateImageView(device_, &view, nullptr, &entry.view), "Vulkan chart image view creation");
         const bool multisampled = samples_ != VK_SAMPLE_COUNT_1_BIT;
-        const std::array attachments{multisampled ? entry.multisampleView : entry.view, entry.view};
+        const std::array attachments{multisampled ? multisampleColor_.view : entry.view, entry.view};
         auto framebuffer = vkInfo<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
         framebuffer.renderPass = renderPass_;
         framebuffer.attachmentCount = multisampled ? 2U : 1U;
@@ -1118,6 +1159,12 @@ void Renderer::Impl::clearRaster() {
 }
 
 void Renderer::Impl::selectTiles(View view, int width, int height) {
+    if (selectedView_ && selectedWidth_ == width && selectedHeight_ == height &&
+        selectedView_->center.x == view.center.x && selectedView_->center.y == view.center.y &&
+        selectedView_->metersPerPixel == view.metersPerPixel) return;
+    selectedView_ = view;
+    selectedWidth_ = width;
+    selectedHeight_ = height;
     visible_.clear();
     const double halfX = (width * 0.5 + symbolMargin) * view.metersPerPixel;
     const double halfY = (height * 0.5 + symbolMargin) * view.metersPerPixel;
@@ -1149,6 +1196,7 @@ void Renderer::Impl::prepareGeometry() {
     uploadBytes_ = 0;
     // Mark existing pages first so trimming cannot remove one needed later this frame.
     for (auto& draw : visible_) {
+        draw.geometry = {};
         const auto entry = resident_.find(draw.tile);
         if (entry != resident_.end()) {
             draw.geometry = entry->second;
@@ -1203,7 +1251,7 @@ void Renderer::Impl::releaseUnusedPages() {
         return false;
     });
     // The current viewport can exceed the budget, in which case visible pages are kept.
-    while (cachedBytes_ > cacheBudget) {
+    while (cachedBytes_ > options_.cacheMiB * mebibyte) {
         const auto oldest = std::ranges::min_element(pages_, {}, [](const auto& page) { return page->lastUse; });
         if (oldest == pages_.end() || (*oldest)->lastUse > completedSerial_) {
             break;
@@ -1329,8 +1377,8 @@ void Renderer::Impl::recordRaster(VkCommandBuffer commands, View view, double sc
     }
 }
 
-void Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
-                                 int width, int height) const {
+std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
+                                        int width, int height) const {
     const VkClearValue clear{{{clearChannel(background_ & 0xffU, format_),
                                clearChannel((background_ >> 8) & 0xffU, format_),
                                clearChannel((background_ >> 16) & 0xffU, format_), 1.0F}}};
@@ -1352,6 +1400,7 @@ void Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, 
     const double scaleY = -2.0 / (height * view.metersPerPixel);
     const VkDeviceSize bufferOffset{};
     const Page* boundPage{};
+    std::size_t drawCount{};
     for (std::size_t index = 0; index < visible_.size();) {
         const auto& draw = visible_[index++];
         auto count = static_cast<std::uint32_t>(draw.tile->vertices.size());
@@ -1378,9 +1427,11 @@ void Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, 
             static_cast<float>(1.0 / view.metersPerPixel)};
         vkCmdPushConstants(commands, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
         vkCmdDraw(commands, count, 1, draw.geometry.firstVertex, 0);
+        ++drawCount;
     }
     recordRaster(commands, view, scaleX, scaleY);
     vkCmdEndRenderPass(commands);
+    return drawCount;
 }
 
 void Renderer::Impl::recordPresentation(VkCommandBuffer commands, VkImage image, bool capture) const {
@@ -1444,7 +1495,35 @@ void Renderer::Impl::completeSnapshot(const Frame& frame, View view, int width, 
     snapshotRequested_ = false;
 }
 
+void Renderer::Impl::readGpuTime(std::size_t index) {
+    auto& frame = frames_[index];
+    if (!timestamps_ || !frame.serial) return;
+    std::array<std::uint64_t, 2> values{};
+    if (vkGetQueryPoolResults(device_, timestamps_, static_cast<std::uint32_t>(2 * index), 2,
+                              sizeof(values), values.data(), sizeof(values[0]), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+        const auto mask = std::numeric_limits<std::uint64_t>::max() >> (64 - timestampBits_);
+        profile_.gpu += ((values[1] - values[0]) & mask) * deviceProperties_.limits.timestampPeriod / 1.0e6;
+        ++profile_.gpuFrames;
+    }
+}
+
+void Renderer::Impl::printProfile(double idleTime) {
+    for (std::size_t i = 0; i < frames_.size(); ++i) readGpuTime(i);
+    const auto& p = profile_;
+    const double frames = std::max<std::size_t>(1, p.frames);
+    std::clog << "Profile: frames=" << p.frames << " avg_draws=" << p.draws / frames
+              << " cpu_ms=" << p.cpu / frames << " wait_ms=" << p.wait / frames
+              << " tile_ms=" << p.tiles / frames << " record_ms=" << p.record / frames
+              << " present_ms=" << p.present / frames;
+    if (p.gpuFrames) std::clog << " gpu_render_ms=" << p.gpu / p.gpuFrames;
+    std::clog << " geometry_peak_mib=" << static_cast<double>(p.geometry) / mebibyte
+              << " staging_peak_mib=" << static_cast<double>(p.staging) / mebibyte
+              << " msaa_peak_mib=" << static_cast<double>(p.multisample) / mebibyte
+              << " device_idle_on_close_ms=" << idleTime << '\n';
+}
+
 bool Renderer::Impl::draw(View view) {
+    const auto start = Clock::now();
     if (!std::isfinite(view.center.x) || !std::isfinite(view.center.y) ||
         !std::isfinite(view.metersPerPixel) || view.metersPerPixel <= 0) {
         throw std::invalid_argument("Invalid chart view");
@@ -1476,6 +1555,7 @@ bool Renderer::Impl::draw(View view) {
     }
     auto& frame = frames_[frameIndex_];
     check(vkWaitForFences(device_, 1, &frame.ready, VK_TRUE, waitForever), "Vulkan frame fence wait");
+    if (options_.profile) readGpuTime(frameIndex_);
     completedSerial_ = std::max(completedSerial_, frame.serial);
     releaseCompletedTextures();
     std::uint32_t index{};
@@ -1489,8 +1569,10 @@ bool Renderer::Impl::draw(View view) {
         check(acquired, "Vulkan swapchain image acquisition");
     }
     ++serial_;
+    const auto acquiredAt = Clock::now();
     selectTiles(view, width, height);
     prepareGeometry();
+    const auto geometryAt = Clock::now();
     check(vkResetCommandBuffer(frame.commands, 0), "Vulkan command buffer reset");
     auto begin = vkInfo<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -1505,7 +1587,15 @@ bool Renderer::Impl::draw(View view) {
         activeRaster_->lastUse = serial_;
     }
     const auto& image = images_[index];
-    recordChart(frame.commands, index, view, width, height);
+    const auto firstQuery = static_cast<std::uint32_t>(2 * frameIndex_);
+    if (timestamps_) {
+        vkCmdResetQueryPool(frame.commands, timestamps_, firstQuery, 2);
+        vkCmdWriteTimestamp(frame.commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_, firstQuery);
+    }
+    const auto draws = recordChart(frame.commands, index, view, width, height);
+    if (timestamps_) {
+        vkCmdWriteTimestamp(frame.commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_, firstQuery + 1);
+    }
     recordPresentation(frame.commands, image.image, capture);
     check(vkEndCommandBuffer(frame.commands), "Vulkan frame command buffer end");
     check(vkResetFences(device_, 1, &frame.ready), "Vulkan frame fence reset");
@@ -1521,6 +1611,7 @@ bool Renderer::Impl::draw(View view) {
     check(vkQueueSubmit(graphicsQueue_, 1, &submit, frame.ready), "Vulkan chart submission");
     frame.serial = serial_;
     frameIndex_ = (frameIndex_ + 1) % frames_.size();
+    const auto submittedAt = Clock::now();
 
     auto present = vkInfo<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
     present.waitSemaphoreCount = 1;
@@ -1529,6 +1620,19 @@ bool Renderer::Impl::draw(View view) {
     present.pSwapchains = &swapchain_;
     present.pImageIndices = &index;
     const auto result = vkQueuePresentKHR(presentQueue_, &present);
+    const auto presentedAt = Clock::now();
+    if (options_.profile) {
+        ++profile_.frames;
+        profile_.draws += draws;
+        profile_.wait += millis(acquiredAt - start);
+        profile_.tiles += millis(geometryAt - acquiredAt);
+        profile_.record += millis(submittedAt - geometryAt);
+        profile_.present += millis(presentedAt - submittedAt);
+        profile_.cpu += millis(presentedAt - start);
+        profile_.geometry = std::max(profile_.geometry, cachedBytes_);
+        profile_.staging = std::max(profile_.staging, frames_[0].staging.capacity + frames_[1].staging.capacity);
+        profile_.multisample = std::max(profile_.multisample, multisampleColor_.bytes);
+    }
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         resize();
         return false;
@@ -1545,7 +1649,7 @@ bool Renderer::Impl::draw(View view) {
     return true;
 }
 
-Renderer::Renderer(SDL_Window* window) : impl_(std::make_unique<Impl>(window)) {
+Renderer::Renderer(SDL_Window* window, RendererOptions options) : impl_(std::make_unique<Impl>(window, options)) {
     impl_->initialize();
 }
 

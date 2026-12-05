@@ -26,42 +26,11 @@ void warmNearby(ChartLoader& loader, const ChartSources& sources, const std::vec
                 std::unordered_set<std::string>& warmed, std::stop_token stop) {
     if (cells.empty() || stop.stop_requested()) return;
 
-    std::mutex mutex;
-    std::condition_variable_any changed;
-    std::size_t downloaded = sources.offline ? cells.size() : 0;
-    const auto download = [&](std::stop_token threadStop) {
-        std::stop_source cancellation;
-        const std::stop_callback cancelView(stop, [&] { cancellation.request_stop(); });
-        const std::stop_callback cancelThread(threadStop, [&] { cancellation.request_stop(); });
-        const auto token = cancellation.get_token();
-        bool reportedFailure = false;
-        for (const auto& cell : cells) {
-            if (token.stop_requested()) break;
-            try {
-                prefetchNoaaCell(sources.cacheDirectory, cell, token);
-            } catch (const std::exception& failure) {
-                if (!token.stop_requested() && !reportedFailure) {
-                    std::osyncstream(std::cerr) << "ENC prefetch: " << failure.what() << '\n';
-                    reportedFailure = true;
-                }
-            }
-            {
-                const std::lock_guard lock(mutex);
-                ++downloaded;
-            }
-            changed.notify_one();
-        }
-    };
-    std::jthread downloads;
-    if (!sources.offline) downloads = std::jthread(download);
-
+    NoaaDownloads downloads(sources, cells, stop);
     bool reportedFailure = false;
     for (std::size_t i = 0; i < cells.size(); ++i) {
-        {
-            std::unique_lock lock(mutex);
-            if (!changed.wait(lock, stop, [&] { return downloaded > i; }) || stop.stop_requested()) break;
-        }
         try {
+            if (!downloads.wait(i)) break;
             if (loader.warmNoaa(sources, cells[i], stop)) warmed.insert(cells[i]);
         } catch (const std::exception& failure) {
             if (!stop.stop_requested() && !reportedFailure) {
@@ -70,8 +39,6 @@ void warmNearby(ChartLoader& loader, const ChartSources& sources, const std::vec
             }
         }
     }
-    // The last notification can precede the downloader's return on the final cell.
-    if (downloads.joinable()) downloads.join();
 }
 
 } // namespace
@@ -193,7 +160,7 @@ void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
         sources.noaaCells.clear();
         try {
             auto cells = noaaCellsForViewportAndNearby(view.viewport, sources.cacheDirectory, refreshCatalog,
-                                                       sources.offline, token);
+                                                       sources.offline, token, sources.prefetchNm);
             sources.noaaCells = std::move(cells.visible);
             nearby = std::move(cells.nearby);
             refreshCatalog = false;
@@ -228,7 +195,11 @@ void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
             }
             finish(std::move(error), retired);
             std::erase_if(nearby, [&](const auto& cell) { return loaded.contains(cell) || warmed.contains(cell); });
-            warmNearby(loader, sources, nearby, warmed, token);
+            try {
+                warmNearby(loader, sources, nearby, warmed, token);
+            } catch (const std::exception& failure) {
+                if (!token.stop_requested()) std::osyncstream(std::cerr) << "ENC prefetch: " << failure.what() << '\n';
+            }
         }
         lock.lock();
     }
