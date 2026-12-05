@@ -1,0 +1,262 @@
+name: Render NOAA US1 ENCs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/noaa-us1-render.yml
+      - CMakeLists.txt
+      - cmake/**
+      - shaders/**
+      - src/**
+      - tools/noaa_us1_cells.py
+      - tools/noaa_us1_contact_sheet.py
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Discover US1 cells and build the renderer
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 20
+    outputs:
+      shards: ${{ steps.catalog.outputs.shards }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential ca-certificates cmake git glslang-tools ninja-build pkg-config python3 \
+            libarchive-dev libcairo2-dev libcurl4-openssl-dev libgdal-dev libgeos-dev libpng-dev \
+            libsdl2-dev libssl-dev libvulkan-dev libxml2-dev zlib1g-dev
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Read the NOAA catalog and split the cells
+        id: catalog
+        run: |
+          mkdir -p render-input
+          python3 tools/noaa_us1_cells.py --output render-input/catalog.json --list-all
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          catalog = json.loads(Path("render-input/catalog.json").read_text())
+          cells = sorted(catalog["cells"], key=lambda cell: cell["id"])
+          specs = []
+          seen = set()
+          active = 0
+          for cell in cells:
+              code = cell["id"]
+              status = cell["status"]
+              path = f"{code}.png" if status == "active" else f"withdrawn/{code}.png"
+              if (not re.fullmatch(r"US1[A-Z0-9]{5}", code) or code in seen or
+                      status not in {"active", "cancelled"} or cell["render_path"] != path):
+                  raise SystemExit(f"Invalid NOAA catalog entry for {code}")
+              seen.add(code)
+              specs.append(f"{code}:{path}")
+              active += status == "active"
+          if not specs:
+              raise SystemExit("The catalog contains no US1 cells")
+          shard_count = min(5, (len(specs) + 4) // 5)
+          shards = [
+              {"id": index + 1, "cells": " ".join(specs[index::shard_count])}
+              for index in range(shard_count)
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+              outputs.write(f"shards={json.dumps(shards, separators=(',', ':'))}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"NOAA lists **{active} active US1 cells** and "
+                            f"**{len(specs) - active} withdrawn US1 cells**.\n")
+          PY
+
+      - name: Build and install the native renderer
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build build --parallel 2
+          cmake --install build --prefix "$PWD/render-input"
+
+      - name: Upload the renderer and catalog
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: noaa-us1-render-input
+          path: render-input/
+          retention-days: 7
+          if-no-files-found: error
+
+  render:
+    name: Render US1 shard ${{ matrix.id }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.shards) }}
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Install renderer runtime and headless Vulkan dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates fonts-dejavu-core libarchive13t64 libcairo2 libcurl4t64 libgdal36 \
+            libgeos-c1t64 libpng16-16t64 libsdl2-2.0-0 libssl3t64 libstdc++6 libvulkan1 libxml2 \
+            mesa-vulkan-drivers vulkan-validationlayers xauth xvfb zlib1g
+
+      - name: Download the renderer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: noaa-us1-render-input
+          path: render-input
+
+      - name: Download NOAA ENC ZIPs and render native Vulkan PNGs
+        env:
+          CELLS: ${{ matrix.cells }}
+          SDL_VIDEODRIVER: x11
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_LAYER_ENABLES: VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+        run: |
+          chmod +x render-input/bin/chartplotter
+          mkdir -p us1-images/withdrawn us1-logs
+          test -r "$VK_DRIVER_FILES"
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          cache=$(mktemp -d)
+          trap 'rm -rf -- "$XDG_RUNTIME_DIR" "$cache"' EXIT
+          read -r -a specs <<< "$CELLS"
+          failed=()
+          for spec in "${specs[@]}"; do
+            cell=${spec%%:*}
+            log="us1-logs/$cell.log"
+            png="us1-images/${spec#*:}"
+            printf 'Rendering %s\n' "$cell"
+            if timeout --kill-after=15s 5m xvfb-run -a -s '-screen 0 1800x1200x24' \
+                render-input/bin/chartplotter --cell "$cell" --portrayal native --size 1600x1000 \
+                --cache-dir "$cache" --snapshot "$png" > "$log" 2>&1 &&
+                grep -Fq 'Ready with 1 ENC cell(s)' "$log" &&
+                test -s "$png" &&
+                test -s "$cache/noaa/$cell.zip" &&
+                ! grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$log"; then
+              (cd "$cache/noaa" && sha256sum "$cell.zip") > "us1-images/$cell.zip.sha256"
+            else
+              printf 'Failed to produce a validated PNG for %s\n' "$cell" >&2
+              tail -n 50 "$log" >&2
+              rm -f -- "$png"
+              failed+=("$cell")
+            fi
+          done
+          if (("${#failed[@]}")); then
+            printf 'Failed cells: %s\n' "${failed[*]}" >&2
+            exit 1
+          fi
+
+      - name: Upload rendered chart images
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: noaa-us1-shard-${{ matrix.id }}
+          path: us1-images/
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Upload logs for failed cells
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: noaa-us1-logs-${{ matrix.id }}
+          path: us1-logs/
+
+  publish:
+    name: Publish the complete PNG archive and contact sheet
+    needs: [prepare, render]
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Install contact sheet dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            ca-certificates fonts-dejavu-core git python3-pil
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Download the catalog
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: noaa-us1-render-input
+          path: render-input
+
+      - name: Download rendered charts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: noaa-us1-shard-*
+          path: noaa-us1
+          merge-multiple: true
+
+      - name: Verify all cells and build the contact sheet
+        run: |
+          cp render-input/catalog.json noaa-us1/catalog.json
+          python3 tools/noaa_us1_contact_sheet.py noaa-us1/catalog.json noaa-us1
+          (
+            cd noaa-us1
+            cat US1*.zip.sha256 > NOAA-ZIP-SHA256SUMS.txt
+            rm -- US1*.zip.sha256
+            find . -type f \( -name '*.png' -o -name catalog.json \) -print0 |
+              sort -z | xargs -0 sha256sum > SHA256SUMS.txt
+          )
+
+      - name: Upload the complete US1 PNG archive
+        id: archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: noaa-us1-renders
+          path: noaa-us1/
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload the contact sheet as an individual PNG
+        id: contact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: noaa-us1/contact-sheet.png
+          archive: false
+          if-no-files-found: error
+
+      - name: Link the outputs
+        env:
+          ARCHIVE_URL: ${{ steps.archive.outputs.artifact-url }}
+          CONTACT_URL: ${{ steps.contact.outputs.artifact-url }}
+        run: |
+          printf '\n- [All chart PNGs, NOAA catalog and checksums](%s)\n- [Contact sheet PNG](%s)\n' \
+            "$ARCHIVE_URL" "$CONTACT_URL" >> "$GITHUB_STEP_SUMMARY"

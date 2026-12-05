@@ -1,14 +1,13 @@
 #pragma once
 
-#include "chart.hpp"
+#include "raster.hpp"
 
 #include <memory>
+#include <optional>
 
 struct SDL_Window;
 
 namespace chart {
-
-struct Raster;
 
 class Renderer {
 public:
@@ -24,6 +23,9 @@ public:
     // Copy the north-up RGBA image and present it over the native charts.
     void setRaster(const Raster& raster);
     void clearRaster();
+    // Capture the next successfully presented frame on the render thread.
+    void requestSnapshot();
+    [[nodiscard]] std::optional<Raster> takeSnapshot();
     bool draw(View view);
     void resize();
     [[nodiscard]] std::string deviceName() const;

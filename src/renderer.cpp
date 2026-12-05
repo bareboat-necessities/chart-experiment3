@@ -2,7 +2,6 @@
 
 #include "chart_frag_spv.hpp"
 #include "chart_vert_spv.hpp"
-#include "raster.hpp"
 #include "raster_frag_spv.hpp"
 #include "raster_vert_spv.hpp"
 
@@ -69,6 +68,15 @@ std::vector<T> enumerate(Query query, const char* operation) {
 constexpr bool srgbFormat(VkFormat format) {
     return format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_R8G8B8A8_SRGB ||
            format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+constexpr bool bgraFormat(VkFormat format) {
+    return format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+}
+
+constexpr bool snapshotFormat(VkFormat format) {
+    return bgraFormat(format) || format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB ||
+           format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 || format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
 }
 
 float clearChannel(unsigned value, VkFormat format) {
@@ -169,6 +177,8 @@ struct Buffer {
     }
 };
 
+enum class BufferPurpose { geometry, upload, readback };
+
 struct RasterTexture {
     VkDevice device;
     VkImage image{};
@@ -241,6 +251,7 @@ struct Frame {
 };
 
 struct SwapImage {
+    VkImage image{};
     VkImageView view{};
     VkFramebuffer framebuffer{};
     VkSemaphore presentReady{};
@@ -276,6 +287,11 @@ public:
     void addChart(const Chart& chart);
     void setRaster(const Raster& raster);
     void clearRaster();
+    void requestSnapshot() {
+        snapshot_.reset();
+        snapshotRequested_ = true;
+    }
+    [[nodiscard]] std::optional<Raster> takeSnapshot() { return std::exchange(snapshot_, std::nullopt); }
     bool draw(View view);
     void resize() { swapchainDirty_ = true; }
     [[nodiscard]] std::string deviceName() const { return deviceProperties_.deviceName; }
@@ -291,7 +307,7 @@ private:
     void destroyImages();
     bool recreateSwapchain(int width, int height);
     void createImages();
-    void createBuffer(Buffer& buffer, VkDeviceSize capacity, bool staging) const;
+    void createBuffer(Buffer& buffer, VkDeviceSize capacity, BufferPurpose purpose) const;
     [[nodiscard]] std::optional<std::uint32_t> memoryType(std::uint32_t allowed,
                                                           VkMemoryPropertyFlags flags) const;
     void selectTiles(View view, int width, int height);
@@ -304,6 +320,8 @@ private:
     void recordRaster(VkCommandBuffer commands, View view, double scaleX, double scaleY) const;
     void recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                      int width, int height) const;
+    void recordPresentation(VkCommandBuffer commands, VkImage image, bool capture) const;
+    void completeSnapshot(const Frame& frame, View view, int width, int height);
 
     SDL_Window* window_;
     std::vector<OrderedChart> charts_;
@@ -322,6 +340,10 @@ private:
     VkSwapchainKHR swapchain_{};
     VkExtent2D extent_{};
     VkFormat format_{VK_FORMAT_UNDEFINED};
+    bool snapshotSupported_{};
+    bool snapshotRequested_{};
+    Buffer snapshotBuffer_;
+    std::optional<Raster> snapshot_;
     VkPipelineLayout pipelineLayout_{};
     VkRenderPass renderPass_{};
     VkPipeline pipeline_{};
@@ -359,6 +381,7 @@ Renderer::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device_, rasterDescriptors_, nullptr);
         vkDestroySampler(device_, rasterSampler_, nullptr);
         pages_.clear();
+        snapshotBuffer_.reset();
         for (auto& frame : frames_) {
             frame.staging.reset();
             vkDestroyFence(device_, frame.ready, nullptr);
@@ -567,7 +590,7 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     const VkAttachmentReference colorReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -710,6 +733,12 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
     info.imageExtent = extent;
     info.imageArrayLayers = 1;
     info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    snapshotSupported_ = (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                         surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
+                         snapshotFormat(surfaceFormat.format);
+    if (snapshotSupported_) {
+        info.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
     const std::array queueIndices{queues_.graphics, queues_.present};
     if (queueIndices[0] != queueIndices[1]) {
         info.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
@@ -748,8 +777,9 @@ void Renderer::Impl::createImages() {
     images_.resize(handles.size());
     for (std::size_t index = 0; index < handles.size(); ++index) {
         auto& entry = images_[index];
+        entry.image = handles[index];
         auto view = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-        view.image = handles[index];
+        view.image = entry.image;
         view.viewType = VK_IMAGE_VIEW_TYPE_2D;
         view.format = format_;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -780,19 +810,33 @@ std::optional<std::uint32_t> Renderer::Impl::memoryType(std::uint32_t allowed,
     return std::nullopt;
 }
 
-void Renderer::Impl::createBuffer(Buffer& buffer, VkDeviceSize capacity, bool staging) const {
+void Renderer::Impl::createBuffer(Buffer& buffer, VkDeviceSize capacity, BufferPurpose purpose) const {
     buffer.reset();
     buffer.device = device_;
     auto info = vkInfo<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
     info.size = capacity;
-    info.usage = staging ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                         : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    switch (purpose) {
+    case BufferPurpose::geometry:
+        info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        break;
+    case BufferPurpose::upload:
+        info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        break;
+    case BufferPurpose::readback:
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        break;
+    }
     check(vkCreateBuffer(device_, &info, nullptr, &buffer.buffer), "Vulkan chart buffer creation");
     VkMemoryRequirements requirements{};
     vkGetBufferMemoryRequirements(device_, buffer.buffer, &requirements);
     constexpr auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     std::optional<std::uint32_t> type;
-    if (staging) {
+    if (purpose == BufferPurpose::readback) {
+        type = memoryType(requirements.memoryTypeBits, host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (!type) {
+            type = memoryType(requirements.memoryTypeBits, host);
+        }
+    } else if (purpose == BufferPurpose::upload) {
         type = memoryType(requirements.memoryTypeBits, host);
     } else {
         // Pi and other unified-memory GPUs can fill the final buffer without a transfer.
@@ -882,7 +926,7 @@ void Renderer::Impl::setRaster(const Raster& raster) {
     write.pImageInfo = &descriptor;
     vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
 
-    createBuffer(texture->staging, size, true);
+    createBuffer(texture->staging, size, BufferPurpose::upload);
     std::memcpy(texture->staging.mapped, raster.rgba.data(), static_cast<std::size_t>(size));
     if (renderPass_ && !rasterPipeline_) {
         createDrawPipeline(format_, true, rasterPipeline_);
@@ -955,7 +999,7 @@ ResidentTile Renderer::Impl::uploadTile(const Tile& tile) {
     if (!page || page->geometry.capacity - page->used < size ||
         (page->used + size) / sizeof(Vertex) > std::numeric_limits<std::uint32_t>::max()) {
         auto next = std::make_unique<Page>();
-        createBuffer(next->geometry, std::max(pageBytes, size), false);
+        createBuffer(next->geometry, std::max(pageBytes, size), BufferPurpose::geometry);
         cachedBytes_ += next->geometry.capacity;
         page = pages_.emplace_back(std::move(next)).get();
     }
@@ -995,7 +1039,7 @@ void Renderer::Impl::recordUploads(Frame& frame) {
     }
     if (frame.staging.capacity < uploadBytes_) {
         const VkDeviceSize capacity = ((uploadBytes_ - 1) / pageBytes + 1) * pageBytes;
-        createBuffer(frame.staging, capacity, true);
+        createBuffer(frame.staging, capacity, BufferPurpose::upload);
     }
     Page* activePage{};
     VkBufferCopy activeCopy{};
@@ -1147,6 +1191,67 @@ void Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, 
     vkCmdEndRenderPass(commands);
 }
 
+void Renderer::Impl::recordPresentation(VkCommandBuffer commands, VkImage image, bool capture) const {
+    auto layout = vkInfo<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
+    layout.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    layout.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    layout.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    layout.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    layout.image = image;
+    layout.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+    VkPipelineStageFlags sourceStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkPipelineStageFlags releaseStages = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    auto host = vkInfo<VkBufferMemoryBarrier>(VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER);
+    if (capture) {
+        layout.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        layout.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        vkCmdPipelineBarrier(commands, sourceStage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &layout);
+
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {extent_.width, extent_.height, 1};
+        vkCmdCopyImageToBuffer(commands, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               snapshotBuffer_.buffer, 1, &copy);
+
+        sourceStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        releaseStages |= VK_PIPELINE_STAGE_HOST_BIT;
+        layout.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        layout.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        host.buffer = snapshotBuffer_.buffer;
+        host.size = VK_WHOLE_SIZE;
+    }
+
+    layout.dstAccessMask = 0;
+    layout.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    vkCmdPipelineBarrier(commands, sourceStage, releaseStages, 0,
+                         0, nullptr, capture ? 1 : 0, capture ? &host : nullptr, 1, &layout);
+}
+
+void Renderer::Impl::completeSnapshot(const Frame& frame, View view, int width, int height) {
+    check(vkWaitForFences(device_, 1, &frame.ready, VK_TRUE, waitForever), "Vulkan snapshot fence wait");
+    const auto halfWidth = width * view.metersPerPixel * 0.5;
+    const auto halfHeight = height * view.metersPerPixel * 0.5;
+    Raster snapshot{
+        {view.center.x - halfWidth, view.center.y - halfHeight,
+         view.center.x + halfWidth, view.center.y + halfHeight},
+        extent_.width, extent_.height, {}};
+    snapshot.rgba.resize(static_cast<std::size_t>(extent_.width) * extent_.height * 4);
+    std::memcpy(snapshot.rgba.data(), snapshotBuffer_.mapped, snapshot.rgba.size());
+    if (bgraFormat(format_)) {
+        for (std::size_t index = 0; index < snapshot.rgba.size(); index += 4) {
+            std::swap(snapshot.rgba[index], snapshot.rgba[index + 2]);
+        }
+    }
+    snapshot_ = std::move(snapshot);
+    snapshotRequested_ = false;
+}
+
 bool Renderer::Impl::draw(View view) {
     if (!std::isfinite(view.center.x) || !std::isfinite(view.center.y) ||
         !std::isfinite(view.metersPerPixel) || view.metersPerPixel <= 0) {
@@ -1162,6 +1267,20 @@ bool Renderer::Impl::draw(View view) {
     }
     if (swapchainDirty_ && !recreateSwapchain(drawableWidth, drawableHeight)) {
         return false;
+    }
+    const bool capture = snapshotRequested_;
+    if (capture) {
+        if (!snapshotSupported_) {
+            throw std::runtime_error("Vulkan surface does not support 8-bit sRGB framebuffer snapshots");
+        }
+        const auto rowBytes = static_cast<VkDeviceSize>(extent_.width) * 4;
+        if (extent_.height > std::numeric_limits<std::size_t>::max() / rowBytes) {
+            throw std::runtime_error("Vulkan snapshot is too large to read");
+        }
+        const auto size = rowBytes * extent_.height;
+        if (snapshotBuffer_.capacity < size) {
+            createBuffer(snapshotBuffer_, size, BufferPurpose::readback);
+        }
     }
     auto& frame = frames_[frameIndex_];
     check(vkWaitForFences(device_, 1, &frame.ready, VK_TRUE, waitForever), "Vulkan frame fence wait");
@@ -1189,10 +1308,11 @@ bool Renderer::Impl::draw(View view) {
     if (activeRaster_) {
         activeRaster_->lastUse = serial_;
     }
+    const auto& image = images_[index];
     recordChart(frame.commands, index, view, width, height);
+    recordPresentation(frame.commands, image.image, capture);
     check(vkEndCommandBuffer(frame.commands), "Vulkan frame command buffer end");
     check(vkResetFences(device_, 1, &frame.ready), "Vulkan frame fence reset");
-    const auto& image = images_[index];
     constexpr VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     auto submit = vkInfo<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     submit.waitSemaphoreCount = 1;
@@ -1223,6 +1343,9 @@ bool Renderer::Impl::draw(View view) {
     if (result != VK_SUBOPTIMAL_KHR) {
         check(result, "Vulkan chart presentation");
     }
+    if (capture) {
+        completeSnapshot(frame, view, width, height);
+    }
     return true;
 }
 
@@ -1237,6 +1360,10 @@ void Renderer::addChart(const Chart& chart) { impl_->addChart(chart); }
 void Renderer::setRaster(const Raster& raster) { impl_->setRaster(raster); }
 
 void Renderer::clearRaster() { impl_->clearRaster(); }
+
+void Renderer::requestSnapshot() { impl_->requestSnapshot(); }
+
+std::optional<Raster> Renderer::takeSnapshot() { return impl_->takeSnapshot(); }
 
 bool Renderer::draw(View view) { return impl_->draw(view); }
 

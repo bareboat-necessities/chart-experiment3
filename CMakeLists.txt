@@ -38,7 +38,7 @@ endforeach()
 
 add_library(chart-data STATIC
     src/cache.cpp src/enc.cpp src/enc_signals.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
-    src/navigation.cpp src/charts.cpp)
+    src/navigation.cpp src/charts.cpp src/png_snapshot.cpp)
 target_include_directories(chart-data PUBLIC src)
 target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
 

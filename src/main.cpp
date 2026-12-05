@@ -3,6 +3,7 @@
 #include "navigation.hpp"
 #include "noaa_raster.hpp"
 #include "noaa_view_loader.hpp"
+#include "png_snapshot.hpp"
 #include "renderer.hpp"
 
 #include <SDL.h>
@@ -10,6 +11,7 @@
 
 #include <charconv>
 #include <deque>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -30,6 +32,7 @@ enum class Portrayal { automatic, noaa, native };
 struct Options {
     chart::ChartSources sources;
     Portrayal portrayal{Portrayal::automatic};
+    std::filesystem::path snapshot;
     int width{1280};
     int height{800};
     int frames{};
@@ -42,7 +45,7 @@ constexpr std::string_view usage =
     "NOAA ENC Chartplotter\n"
     "Usage: chartplotter [--area WEST,SOUTH,EAST,NORTH] [--cell CELL]...\n"
     "                    [--cache-dir DIR] [--refresh | --offline] [--portrayal noaa|native]\n"
-    "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N]\n"
+    "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N] [--snapshot FILE.png]\n"
     "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
     "\n"
     "Without chart inputs, opens NOAA cell US5NYCBG (New York Lower Bay).\n"
@@ -53,6 +56,7 @@ constexpr std::string_view usage =
     "--portrayal native draws directly from the prepared vector meshes.\n"
     "--offline uses downloaded charts and local inputs without network access.\n"
     "--prepare-only builds the cache without opening a window.\n"
+    "--snapshot writes a PNG of the rendered Vulkan frame after chart preparation and exits.\n"
     "Drag to pan, scroll or pinch to zoom, Home to fit, F11 for fullscreen and Esc to exit.\n";
 
 int integer(std::string_view input, std::string_view option, int minimum, int maximum) {
@@ -107,6 +111,11 @@ Options parse(int argc, char** argv) {
             options.prepareOnly = true;
         } else if (argument == "--frames") {
             options.frames = integer(next(), argument, 1, 100000);
+        } else if (argument == "--snapshot" || argument.starts_with("--snapshot=")) {
+            options.snapshot = argument == "--snapshot" ? next() : argument.substr(11);
+            if (options.snapshot.empty()) {
+                throw std::invalid_argument("--snapshot requires an output path");
+            }
         } else if (argument == "--size") {
             const auto value = next();
             const auto separator = value.find('x');
@@ -123,6 +132,9 @@ Options parse(int argc, char** argv) {
 
     if (options.sources.refresh && options.sources.offline) {
         throw std::invalid_argument("Choose one of --refresh and --offline");
+    }
+    if (options.prepareOnly && !options.snapshot.empty()) {
+        throw std::invalid_argument("--snapshot cannot be used with --prepare-only");
     }
     if (!options.help && options.sources.cacheDirectory.empty()) {
         options.sources.cacheDirectory = chart::defaultCacheDirectory();
@@ -452,6 +464,8 @@ void show(const Options& options) {
     ChartStats stats;
     chart::LoadProgress progress;
     std::string error;
+    const bool batchMode = options.frames != 0 || !options.snapshot.empty();
+    const int targetFrames = std::max(1, options.frames);
     int presented = 0;
     std::string title;
     auto handle = [&](const SDL_Event& event) {
@@ -518,7 +532,7 @@ void show(const Options& options) {
                     error = "No ENC charts were loaded";
                 }
                 if (!error.empty()) {
-                    if (options.frames != 0) {
+                    if (batchMode) {
                         throw std::runtime_error(error);
                     }
                     std::cerr << "chartplotter: " << error << '\n';
@@ -586,16 +600,35 @@ void show(const Options& options) {
             title = label.str();
             SDL_SetWindowTitle(window.get(), title.c_str());
         }
+        const bool batchFrame = finished && !rasterPending && batchMode;
+        const bool capturing = batchFrame && presented + 1 == targetFrames && !options.snapshot.empty();
+        if (capturing) {
+            renderer.requestSnapshot();
+        }
         if (renderer.draw(view)) {
-            dirty = finished && !rasterPending && options.frames != 0;
-            if (dirty && ++presented == options.frames) {
-                std::cout << "Presented " << presented << " frame(s)\n";
-                break;
+            dirty = batchFrame;
+            if (batchFrame && ++presented == targetFrames) {
+                if (capturing) {
+                    auto snapshot = renderer.takeSnapshot();
+                    if (!snapshot) {
+                        throw std::runtime_error("Vulkan did not return the requested snapshot");
+                    }
+                    chart::writePngSnapshot(options.snapshot, *snapshot);
+                    std::cout << "Saved Vulkan snapshot " << options.snapshot << " ("
+                              << snapshot->width << 'x' << snapshot->height << ")\n";
+                }
+                if (options.frames != 0) {
+                    std::cout << "Presented " << presented << " frame(s)\n";
+                }
+                return;
             }
         } else {
             // Out-of-date surfaces can briefly have zero drawable extent.
             SDL_Delay(16);
         }
+    }
+    if (!options.snapshot.empty()) {
+        throw std::runtime_error("The window closed before the Vulkan snapshot was captured");
     }
 }
 

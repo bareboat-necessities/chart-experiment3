@@ -87,9 +87,10 @@ jobs:
             > "$cache/noaa/catalog-v1.txt"
           timeout 60s xvfb-run -a -s '-screen 0 1280x800x24' "$plotter" \
             --offline --portrayal native --area=-71.06,42.34,-71.03,42.37 --cache-dir "$cache" \
-            --frames 4 2>&1 | tee "$work_dir/vulkan.log"
+            --frames 4 --snapshot "$work_dir/native.png" 2>&1 | tee "$work_dir/vulkan.log"
           grep -Fq 'Ready with 1 ENC cell(s)' "$work_dir/vulkan.log"
           grep -Fq 'Presented 4 frame(s)' "$work_dir/vulkan.log"
+          test "$(od -An -N8 -tx1 "$work_dir/native.png" | tr -d '[:space:]')" = 89504e470d0a1a0a
           official=(--portrayal noaa --area=-71.06,42.34,-71.03,42.37 --size 640x400 --cache-dir "$cache" --frames 4)
           timeout 60s xvfb-run -a "$plotter" "${official[@]}" 2>&1 | tee "$work_dir/noaa.log"
           grep -Fq 'Using official NOAA ENC Viewer portrayal' "$work_dir/noaa.log"

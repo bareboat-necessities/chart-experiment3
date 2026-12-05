@@ -79,6 +79,16 @@ For a Raspberry Pi, start with the cells that cover your area. State and distric
 
 Chart sources and prepared data are stored under `$XDG_CACHE_HOME/chartplotter` or `~/.cache/chartplotter`. Use `--cache-dir DIR` to choose a location. Keep the same directory when reopening a chart offline. Use `--size WIDTHxHEIGHT` to set the initial window size.
 
+## PNG snapshots
+
+`--snapshot` writes a PNG of the fitted Vulkan view after chart loading finishes and then exits. For example, render an overview cell directly from its S-57 vectors:
+
+```sh
+./build/chartplotter --cell US1GLBCF --portrayal native --size 1600x1000 --snapshot US1GLBCF.png
+```
+
+Use `xvfb-run -a` on a machine without a desktop. The [NOAA US1 overview renders workflow](.github/workflows/noaa-us1-render.yml) reads NOAA’s individual ENC catalog on each run and renders every listed `US1*` ZIP. Its artifact contains a PNG per cell, a contact sheet, and the source catalog metadata. NOAA’s canceled cells are listed as historical and grouped under `withdrawn/`.
+
 ## How it works
 
 Native light and fog-signal labels use the S-57 color, signal group and period, for example `Fl(1)G 4s` and `Horn(1) 13s`. The viewer draws light and fog signals in separate positions when they share an aid and uses upright antialiased metric sounding digits with smaller tenths.
