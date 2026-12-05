@@ -10,11 +10,14 @@ class OGRFeature;
 
 namespace chart {
 
+enum class EncLabelKind { feature, light, fogSignal };
+
 struct EncLabel {
     std::string text;
     int priority{};
     double scaleFactor{};
     bool besideMark{};
+    EncLabelKind kind{EncLabelKind::feature};
 };
 
 struct TextRun {

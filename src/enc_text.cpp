@@ -1,4 +1,5 @@
 #include "enc_text.hpp"
+#include "enc_signals.hpp"
 
 #include <cairo.h>
 #include <cpl_string.h>
@@ -94,39 +95,18 @@ std::string abbreviations(const OGRFeature& feature, const char* field,
     return result;
 }
 
-std::string lightDescription(const OGRFeature& feature) {
-    constexpr std::array<std::string_view, 13> characteristics{
-        "", "F", "Fl", "LFl", "Q", "VQ", "UQ", "Iso", "Oc", "IQ", "IVQ", "IUQ", "Mo"
-    };
-    constexpr std::array<std::string_view, 14> colours{
-        "", "W", "", "R", "G", "Bu", "Y", "", "", "Am", "Vi", "Or", "", ""
-    };
-    const auto code = numberField(feature, "LITCHR").value_or(0);
-    if (code < 1 || code >= characteristics.size()) {
-        return {};
-    }
-    std::string description(characteristics[static_cast<std::size_t>(code)]);
-    const auto group = textField(feature, "SIGGRP");
-    if (group.size() > 2 && group.size() <= 16 && group != "(1)" && group != "(0)" && group != "(?)") {
-        description += group;
-    }
-    const auto colour = abbreviations(feature, "COLOUR", colours, "");
-    if (!colour.empty()) {
-        description += "." + colour;
-    }
-    if (const auto period = numberField(feature, "SIGPER"); period && *period > 0 && *period < 1000) {
-        description += " " + decimal(*period) + "s";
-    }
-    return description;
-}
-
 } // namespace
 
 std::optional<EncLabel> encLabel(std::string_view layer, const OGRFeature& feature) {
     if (layer == "LIGHTS") {
-        auto text = lightDescription(feature);
+        auto text = encLightCode(feature);
         if (!text.empty()) {
-            return EncLabel{std::move(text), 1, 1.25, true};
+            return EncLabel{std::move(text), -2, 2.0, true, EncLabelKind::light};
+        }
+    } else if (layer == "FOGSIG") {
+        auto text = encFogSignalCode(feature);
+        if (!text.empty()) {
+            return EncLabel{std::move(text), -1, 2.0, true, EncLabelKind::fogSignal};
         }
     }
     if (layer == "SBDARE") {

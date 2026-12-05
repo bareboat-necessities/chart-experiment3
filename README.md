@@ -81,6 +81,8 @@ Chart sources and prepared data are stored under `$XDG_CACHE_HOME/chartplotter` 
 
 ## How it works
 
+Native light and fog-signal labels use the S-57 color, signal group and period, for example `Fl(1)G 4s` and `Horn(1) 13s`. The viewer draws light and fog signals in separate positions when they share an aid and uses upright antialiased metric sounding digits with smaller tenths.
+
 Preprocessing reads S-57 features with GDAL, projects them to Web Mercator, and converts chart areas, lines and point marks into Vulkan-ready triangles. Spatial tiles keep coordinates local for precision and let the renderer skip geometry outside the current view. Changes to local sources or their numbered updates invalidate the cached meshes. Downloaded NOAA cells use the last prepared edition until you request `--refresh`. On a warm start the prepared triangles can go straight to Vulkan, and the viewer redraws when the view or window changes.
 
 The local day portrayal includes coastlines and harbor structures, channel and regulated area boundaries, metric soundings, named features and berths, bridge clearances, seabed descriptions, navigation aids, light characteristics and sectors, and hazards such as wrecks and rocks. It implements a subset of the S-57 display rules. The plotter follows the NOAA ENC ingestion and cache approach in [Chart Experiment 1](https://github.com/bareboat-necessities/chart-experiment1) and the 2D Vulkan viewer in [Chart Experiment 2](https://github.com/bareboat-necessities/chart-experiment2). Use an approved navigation system for navigation.

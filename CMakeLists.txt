@@ -37,13 +37,13 @@ foreach(SHADER chart.vert chart.frag raster.vert raster.frag)
 endforeach()
 
 add_library(chart-data STATIC
-    src/cache.cpp src/enc.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
+    src/cache.cpp src/enc.cpp src/enc_signals.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
     src/navigation.cpp src/charts.cpp)
 target_include_directories(chart-data PUBLIC src)
 target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
 
 # Bump the mesh generation when the stored format, projection or portrayal changes.
-set(CACHE_VERSION "s57-portrayal-2")
+set(CACHE_VERSION "s57-portrayal-3")
 target_compile_definitions(chart-data PRIVATE "CHART_CACHE_VERSION=\"${CACHE_VERSION}\"")
 
 add_executable(chartplotter
@@ -57,4 +57,7 @@ if(BUILD_TESTING)
     add_executable(chart-tests tests/chart_tests.cpp)
     target_link_libraries(chart-tests PRIVATE chart-data)
     add_test(NAME chart-tests COMMAND chart-tests)
+    add_executable(enc-signals-tests tests/enc_signals_tests.cpp)
+    target_link_libraries(enc-signals-tests PRIVATE chart-data PkgConfig::CHART_DATA)
+    add_test(NAME enc-signals-tests COMMAND enc-signals-tests)
 endif()

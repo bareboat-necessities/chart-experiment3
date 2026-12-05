@@ -1,6 +1,7 @@
 #include "enc.hpp"
 #include "enc_text.hpp"
 
+#include <cairo.h>
 #include <gdal_priv.h>
 #include <geos_c.h>
 #include <ogrsf_frmts.h>
@@ -73,7 +74,7 @@ Color depthColor(const OGRFeature& feature) {
 
 enum class Pass : std::uint32_t {
     coverage, depths, dredged, land, structures, contours, shoreline, routes,
-    hazards, soundings, labels, aids, hazardSymbols, lights
+    hazards, soundings, labels, aids, hazardSymbols, lights, signalLabels
 };
 
 enum class Mark {
@@ -331,7 +332,13 @@ private:
         Point point;
         EncLabel label;
         double cutoff{};
-        bool placed{};
+        std::optional<Point> offset;
+    };
+
+    struct DepthObstacle {
+        Point point;
+        Bounds offsets;
+        float cutoff{};
     };
 
     std::optional<Point> labelAnchor(const OGRGeometry& geometry) {
@@ -400,35 +407,38 @@ private:
             const double scamin = number(feature, "SCAMIN").value_or(0);
             const double naturalLimit = nativePixel_ * label->scaleFactor;
             const auto cutoff = scamin > 0 ? std::min(naturalLimit, scamin * projectedPixel_) : naturalLimit;
-            labels_.push_back({*point, std::move(*label), cutoff, false});
+            if (label->kind != EncLabelKind::feature) {
+                const auto [entry, inserted] = signalLabels_.try_emplace(
+                    std::tuple{point->x, point->y, label->text}, labels_.size());
+                if (!inserted) {
+                    auto& earlier = labels_[entry->second];
+                    earlier.cutoff = std::max(earlier.cutoff, cutoff);
+                    return;
+                }
+            }
+            labels_.push_back({*point, std::move(*label), cutoff, std::nullopt});
         }
     }
 
     void drawLabels() {
+        if (labels_.empty()) {
+            return;
+        }
         std::ranges::stable_sort(labels_, {}, [](const auto& candidate) { return candidate.label.priority; });
         constexpr std::array factors{2.0, 1.25, 0.8, 0.5, 0.32, 0.2, 0.12, 0.07};
-        constexpr double besideOffset = -16.0;
 
         for (double factor : factors) {
             const double scale = std::max(0.025, factor * nativePixel_);
             const double gridSize = scale * 96;
             using Cell = std::pair<std::int64_t, std::int64_t>;
             std::map<Cell, std::vector<Bounds>> occupied;
-            auto reserve = [&](const LabelCandidate& candidate) {
-                const auto newline = candidate.label.text.find('\n');
-                const auto glyphs = newline == std::string::npos ? candidate.label.text.size() :
-                    std::max(newline, candidate.label.text.size() - newline - 1);
-                const double halfWidth = std::clamp(4.0 * static_cast<double>(glyphs) + 3, 9.0, 77.0) * scale;
-                const double halfHeight = (newline == std::string::npos ? 8.0 : 15.0) * scale;
-                const double centerY = candidate.point.y + (candidate.label.besideMark ? besideOffset * scale : 0.0);
-                const Bounds area{candidate.point.x - halfWidth, centerY - halfHeight,
-                                  candidate.point.x + halfWidth, centerY + halfHeight};
-                const auto column = [gridSize](double value) { return static_cast<std::int64_t>(std::floor(value / gridSize)); };
+            const auto column = [gridSize](double value) { return static_cast<std::int64_t>(std::floor(value / gridSize)); };
+            auto reserve = [&](Bounds area, bool checkOverlap) {
                 const auto west = column(area.west);
                 const auto east = column(area.east);
                 const auto south = column(area.south);
                 const auto north = column(area.north);
-                if (!candidate.placed) {
+                if (checkOverlap) {
                     for (auto y = south; y <= north; ++y) {
                         for (auto x = west; x <= east; ++x) {
                             const auto existing = occupied.find({x, y});
@@ -446,23 +456,73 @@ private:
                 }
                 return true;
             };
+            const auto boundsAt = [scale](Point point, Bounds offsets) {
+                return Bounds{point.x + offsets.west * scale, point.y + offsets.south * scale,
+                              point.x + offsets.east * scale, point.y + offsets.north * scale};
+            };
+            const auto labelSize = [](const EncLabel& label) {
+                const auto newline = label.text.find('\n');
+                const auto glyphs = newline == std::string::npos ? label.text.size() :
+                    std::max(newline, label.text.size() - newline - 1);
+                return Point{std::clamp(4.0 * static_cast<double>(glyphs) + 3, 9.0, 77.0),
+                             newline == std::string::npos ? 8.0 : 15.0};
+            };
+            const auto labelBounds = [&](const LabelCandidate& candidate, Point offset, Point size) {
+                return boundsAt(candidate.point, {offset.x - size.x, offset.y - size.y,
+                                                  offset.x + size.x, offset.y + size.y});
+            };
+
+            for (const auto& hazard : depthObstacles_) {
+                if (hazard.cutoff >= scale) {
+                    reserve(boundsAt(hazard.point, hazard.offsets), false);
+                }
+            }
+            for (const auto& sounding : soundings_) {
+                if (sounding.visibleCutoff >= scale) {
+                    reserve(boundsAt(sounding.point, soundingTextOffsets(sounding)), false);
+                }
+            }
+            for (const auto& candidate : labels_) {
+                if (candidate.label.kind != EncLabelKind::feature && candidate.cutoff >= scale) {
+                    reserve(boundsAt(candidate.point, {-9, -9, 12, 11}), false);
+                }
+            }
 
             for (const auto& candidate : labels_) {
-                if (candidate.placed) {
-                    reserve(candidate);
+                if (candidate.offset) {
+                    reserve(labelBounds(candidate, *candidate.offset, labelSize(candidate.label)), false);
                 }
             }
             for (auto& candidate : labels_) {
                 checkStop(stop_);
-                if (candidate.placed || candidate.cutoff < scale || !reserve(candidate)) {
+                if (candidate.offset || candidate.cutoff < scale) {
                     continue;
                 }
-                candidate.placed = true;
-                auto& tile = tileFor(Pass::labels, static_cast<float>(scale), candidate.point);
+                const auto size = labelSize(candidate.label);
+                constexpr std::array<Point, 6> lightOffsets{{{0, -19}, {0, -36}, {0, 24}, {0, 42}, {0, -53}, {0, 57}}};
+                constexpr std::array<Point, 6> fogOffsets{{{0, 23}, {0, 40}, {0, -34}, {0, -51}, {0, 57}, {0, -69}}};
+                const std::array<Point, 1> featureOffset{{{0, candidate.label.besideMark ? -16.0 : 0.0}}};
+                const auto offsets = candidate.label.kind == EncLabelKind::light ? std::span<const Point>(lightOffsets) :
+                    candidate.label.kind == EncLabelKind::fogSignal ? std::span<const Point>(fogOffsets) :
+                    std::span<const Point>(featureOffset);
+                const auto fits = [&](Point offset) { return reserve(labelBounds(candidate, offset, size), true); };
+                if (const auto place = std::ranges::find_if(offsets, fits); place != offsets.end()) {
+                    candidate.offset = *place;
+                } else if (candidate.label.kind != EncLabelKind::feature && size.x <= 40) {
+                    const std::array<Point, 2> beside{{{size.x + 11, 0}, {-size.x - 11, 0}}};
+                    if (const auto place = std::ranges::find_if(beside, fits); place != beside.end()) {
+                        candidate.offset = *place;
+                    }
+                }
+                if (!candidate.offset) {
+                    continue;
+                }
+                const auto pass = candidate.label.kind == EncLabelKind::feature ? Pass::labels : Pass::signalLabels;
+                auto& tile = tileFor(pass, static_cast<float>(scale), candidate.point);
                 for (const auto& [x, y, length, alpha] : rasterizeEncLabel(candidate.label.text)) {
-                    const double top = y + (candidate.label.besideMark ? besideOffset : 0.0);
-                    const double left = x;
-                    const double right = x + length;
+                    const double top = y + candidate.offset->y;
+                    const double left = x + candidate.offset->x;
+                    const double right = left + length;
                     const Color text = (ink & 0x00FFFFFFU) | (static_cast<Color>(alpha) << 24U);
                     quad(tile, candidate.point, candidate.point, {left, top}, {left, top - 1},
                          {right, top}, {right, top - 1}, text);
@@ -484,6 +544,7 @@ private:
         double scaleLimit;
         bool uncertain;
         bool swept;
+        float visibleCutoff{};
     };
 
     std::optional<Point> project(double longitude, double latitude) const {
@@ -783,48 +844,116 @@ private:
              {b.x - perpendicular.x, b.y - perpendicular.y}, color);
     }
 
-    static void depthDigit(Tile& tile, Point point, unsigned digit, Point offset, double scale, Color color) {
-        // Stroke paths use a four-by-eight design grid. Unlike seven-segment
-        // numerals, rounded edges and distinct digit shapes read at chart size.
-        static constexpr Point zero[]{{2, 0}, {0.6, 0.5}, {0, 2}, {0, 6},
-                                      {0.6, 7.5}, {2, 8}, {3.4, 7.5}, {4, 6},
-                                      {4, 2}, {3.4, 0.5}, {2, 0}};
-        static constexpr Point one[]{{0.65, 6.5}, {2.45, 8}, {2.45, 0}};
-        static constexpr Point two[]{{0, 6.1}, {0.55, 7.5}, {2, 8}, {3.45, 7.5}, {4, 6.1},
-                                     {3.5, 4.9}, {0, 0}, {4, 0}};
-        static constexpr Point three[]{{0, 7.1}, {1.15, 8}, {2.85, 8}, {4, 7}, {4, 6},
-                                       {2.85, 4.45}, {1.35, 4.45}, {2.85, 4.45},
-                                       {4, 3.05}, {4, 1.2}, {2.85, 0}, {1.15, 0}, {0, 0.8}};
-        static constexpr Point four[]{{3.2, 0}, {3.2, 8}, {0, 2.5}, {4.25, 2.5}};
-        static constexpr Point five[]{{4, 8}, {0.5, 8}, {0, 4.6}, {2.7, 4.9}, {4, 3.65},
-                                      {4, 1.6}, {2.8, 0.1}, {1.2, 0}, {0, 0.85}};
-        static constexpr Point six[]{{3.55, 7.65}, {2, 8}, {0.6, 6.85}, {0, 4.65},
-                                     {0, 1.7}, {0.75, 0.35}, {2, 0}, {3.4, 0.6},
-                                     {4, 2}, {3.6, 3.7}, {2.3, 4.4}, {0.1, 3.8}};
-        static constexpr Point seven[]{{0, 8}, {4, 8}, {1.4, 0}};
-        static constexpr Point eight[]{{2, 4.15}, {0.55, 5.05}, {0.15, 6.35}, {0.7, 7.55},
-                                       {2, 8}, {3.4, 7.55}, {3.85, 6.35}, {3.45, 5.05},
-                                       {2, 4.15}, {0.45, 3.25}, {0, 1.75}, {0.65, 0.45},
-                                       {2, 0}, {3.4, 0.45}, {4, 1.75}, {3.55, 3.25}, {2, 4.15}};
-        static constexpr Point nine[]{{0.35, 0.35}, {2.05, 0}, {3.45, 1.25}, {4, 3.5},
-                                      {4, 6.45}, {3.35, 7.7}, {2, 8}, {0.55, 7.45},
-                                      {0, 6.1}, {0.4, 4.4}, {1.7, 3.7}, {3.95, 4.2}};
-        static constexpr std::array<std::span<const Point>, 10> digits{
-            zero, one, two, three, four, five, six, seven, eight, nine,
+    struct DepthGlyph {
+        struct InkRect {
+            int x;
+            int y;
+            int width;
+            int height;
+            std::uint8_t alpha;
         };
-        const auto transform = [&](Point p) {
-            return Point{offset.x + (p.x + 0.055 * p.y) * scale, offset.y + p.y * 1.2 * scale};
-        };
-        const auto path = digits[digit];
-        for (std::size_t i = 1; i < path.size(); ++i) {
-            pixelStroke(tile, point, transform(path[i - 1]), transform(path[i]),
-                        std::max(0.88, 1.15 * scale), color);
-        }
+        std::vector<InkRect> ink;
+        int advance{};
+    };
+
+    struct DepthFont {
+        std::array<DepthGlyph, 10> whole;
+        std::array<DepthGlyph, 10> tenths;
+        DepthGlyph unknown;
+    };
+
+    static const DepthFont& depthFont() {
+        // Render each glyph once. The merged coverage rectangles preserve the
+        // font's hinting and antialiasing in the existing cached Vulkan mesh.
+        static const DepthFont font = [] {
+            constexpr int size = 18;
+            constexpr int originX = 2;
+            constexpr int baseline = 14;
+            const std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface(
+                cairo_image_surface_create(CAIRO_FORMAT_A8, size, size), cairo_surface_destroy);
+            const std::unique_ptr<cairo_t, decltype(&cairo_destroy)> context(
+                cairo_create(surface.get()), cairo_destroy);
+            const std::unique_ptr<cairo_font_options_t, decltype(&cairo_font_options_destroy)> options(
+                cairo_font_options_create(), cairo_font_options_destroy);
+            cairo_font_options_set_antialias(options.get(), CAIRO_ANTIALIAS_GRAY);
+            cairo_font_options_set_hint_style(options.get(), CAIRO_HINT_STYLE_FULL);
+            cairo_font_options_set_hint_metrics(options.get(), CAIRO_HINT_METRICS_ON);
+            cairo_set_font_options(context.get(), options.get());
+            cairo_select_font_face(context.get(), "DejaVu Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+
+            auto makeGlyph = [&](char digit, double fontSize) {
+                const char text[]{digit, '\0'};
+                cairo_set_operator(context.get(), CAIRO_OPERATOR_CLEAR);
+                cairo_paint(context.get());
+                cairo_set_operator(context.get(), CAIRO_OPERATOR_OVER);
+                cairo_set_source_rgba(context.get(), 1, 1, 1, 1);
+                cairo_set_font_size(context.get(), fontSize);
+                cairo_move_to(context.get(), originX, baseline);
+                cairo_show_text(context.get(), text);
+                cairo_text_extents_t extents{};
+                cairo_text_extents(context.get(), text, &extents);
+                if (cairo_status(context.get()) != CAIRO_STATUS_SUCCESS) {
+                    throw std::runtime_error("Cannot rasterize depth sounding numerals");
+                }
+                cairo_surface_flush(surface.get());
+
+                const auto* image = cairo_image_surface_get_data(surface.get());
+                const int stride = cairo_image_surface_get_stride(surface.get());
+                std::array<std::array<std::uint8_t, size>, size> pixels{};
+                for (int y = 0; y < size; ++y) {
+                    for (int x = 0; x < size; ++x) {
+                        const int alpha = image[y * stride + x];
+                        pixels[y][x] = static_cast<std::uint8_t>(std::min(255, (alpha + 15) / 32 * 32));
+                    }
+                }
+
+                DepthGlyph glyph;
+                glyph.advance = static_cast<int>(std::lround(extents.x_advance));
+                for (int y = 0; y < size; ++y) {
+                    for (int x = 0; x < size; ++x) {
+                        const auto alpha = pixels[y][x];
+                        if (alpha == 0) {
+                            continue;
+                        }
+                        int right = x + 1;
+                        while (right < size && pixels[y][right] == alpha) {
+                            ++right;
+                        }
+                        int bottom = y + 1;
+                        while (bottom < size &&
+                               std::all_of(pixels[bottom].begin() + x, pixels[bottom].begin() + right,
+                                           [alpha](auto value) { return value == alpha; })) {
+                            ++bottom;
+                        }
+                        for (int row = y; row < bottom; ++row) {
+                            std::fill(pixels[row].begin() + x, pixels[row].begin() + right, 0);
+                        }
+                        glyph.ink.push_back({x - originX, baseline - bottom, right - x, bottom - y, alpha});
+                    }
+                }
+                return glyph;
+            };
+
+            DepthFont result;
+            for (int digit = 0; digit < 10; ++digit) {
+                result.whole[digit] = makeGlyph(static_cast<char>('0' + digit), 13);
+                result.tenths[digit] = makeGlyph(static_cast<char>('0' + digit), 9);
+            }
+            result.unknown = makeGlyph('?', 13);
+            return result;
+        }();
+        return font;
     }
 
-    static double depthText(Tile& tile, Point point, double depth, double baseline, Color color) {
+    struct DepthDigits {
+        std::array<char, 12> whole{};
+        std::size_t count{};
+        unsigned tenth{};
+    };
+
+    static std::optional<DepthDigits> depthDigits(double depth) {
         if (!std::isfinite(depth) || std::abs(depth) > 12'000) {
-            return 0;
+            return std::nullopt;
         }
         const int precision = depth < 31 ? 10 : 1;
         // Truncate toward the shoaler value. nextafter protects exact
@@ -832,25 +961,54 @@ private:
         const auto scaled = static_cast<int>(std::floor(std::nextafter(
             depth * precision, std::numeric_limits<double>::infinity())));
         const int magnitude = std::abs(scaled);
-        const int whole = magnitude / precision;
-        const int decimal = magnitude % precision;
-        std::array<char, 12> text{};
-        const auto [end, error] = std::to_chars(text.data(), text.data() + text.size(), whole);
+        DepthDigits digits;
+        const auto [end, error] = std::to_chars(digits.whole.data(), digits.whole.data() + digits.whole.size(),
+                                                magnitude / precision);
         if (error != std::errc{}) {
+            return std::nullopt;
+        }
+        digits.count = static_cast<std::size_t>(end - digits.whole.data());
+        digits.tenth = static_cast<unsigned>(magnitude % precision);
+        return digits;
+    }
+
+    static int depthDigitsWidth(const DepthDigits& digits) {
+        const auto& font = depthFont();
+        int width = digits.tenth != 0 ? font.tenths[digits.tenth].advance : 0;
+        for (std::size_t i = 0; i < digits.count; ++i) {
+            width += font.whole[digits.whole[i] - '0'].advance;
+        }
+        return width;
+    }
+
+    static int depthTextWidth(std::optional<double> depth) {
+        const auto digits = depth ? depthDigits(*depth) : std::nullopt;
+        return digits ? depthDigitsWidth(*digits) : depthFont().unknown.advance;
+    }
+
+    static void drawDepthGlyph(Tile& tile, Point point, Point offset, const DepthGlyph& glyph, Color color) {
+        for (const auto& box : glyph.ink) {
+            const auto alpha = ((color >> 24) * box.alpha + 127) / 255;
+            const Color shade = (color & 0x00FFFFFFU) | (alpha << 24);
+            pixelBox(tile, point, offset.x + box.x, offset.y + box.y, box.width, box.height, shade);
+        }
+    }
+
+    static double depthText(Tile& tile, Point point, double depth, double baseline, Color color) {
+        const auto digits = depthDigits(depth);
+        if (!digits) {
             return 0;
         }
-        constexpr double advance = 6.15;
-        constexpr double decimalScale = 0.68;
-        const double width = (end - text.data() - 1) * advance + 4.6 +
-            (decimal != 0 ? advance * decimalScale : 0);
+        const auto& font = depthFont();
+        const double width = depthDigitsWidth(*digits);
         double x = -width * 0.5;
-        for (const auto* digit = text.data(); digit != end; ++digit) {
-            depthDigit(tile, point, static_cast<unsigned>(*digit - '0'), {x, baseline}, 1.0, color);
-            x += advance;
+        for (std::size_t i = 0; i < digits->count; ++i) {
+            const auto& glyph = font.whole[digits->whole[i] - '0'];
+            drawDepthGlyph(tile, point, {x, baseline}, glyph, color);
+            x += glyph.advance;
         }
-        if (decimal != 0) {
-            depthDigit(tile, point, static_cast<unsigned>(decimal), {x - 0.65, baseline - 1.0},
-                       decimalScale, color);
+        if (digits->tenth != 0) {
+            drawDepthGlyph(tile, point, {x, baseline - 1.0}, font.tenths[digits->tenth], color);
         }
         if (depth < 0) {
             pixelStroke(tile, point, {-width * 0.5, baseline - 2.4}, {width * 0.5, baseline - 2.4},
@@ -866,13 +1024,9 @@ private:
         if (sounding.depth) {
             width = depthText(tile, sounding.point, *sounding.depth, baseline, color);
         } else {
-            static constexpr Point question[]{{-2, 2}, {-1.15, 4.2}, {1.1, 4.35}, {2.1, 2.8},
-                                              {1.8, 1.15}, {0, -0.2}, {0, -1.6}};
-            for (std::size_t index = 1; index < std::size(question); ++index) {
-                pixelStroke(tile, sounding.point, question[index - 1], question[index], 1.12, color);
-            }
-            pixelBox(tile, sounding.point, -0.6, -4.3, 1.2, 1.2, color);
-            width = 4.6;
+            const auto& glyph = depthFont().unknown;
+            width = glyph.advance;
+            drawDepthGlyph(tile, sounding.point, {-width * 0.5, baseline}, glyph, color);
         }
         if (sounding.swept) {
             pixelStroke(tile, sounding.point, {-width * 0.5 - 1.5, 7}, {width * 0.5 + 1.5, 7},
@@ -889,6 +1043,36 @@ private:
                 pixelStroke(tile, sounding.point, edge(start), edge(start + 0.42 / dashes), 0.85, color);
             }
         }
+    }
+
+    static Bounds soundingTextOffsets(const Sounding& sounding) {
+        const double halfWidth = depthTextWidth(sounding.depth) * 0.5 +
+            (sounding.uncertain ? 3.5 : sounding.swept ? 2.0 : 0.75);
+        const double bottom = sounding.uncertain ? -8.5 : sounding.depth.value_or(0) < 0 ? -8.0 : -6.0;
+        const double top = sounding.uncertain ? 8.5 : sounding.swept ? 7.5 : 6.0;
+        return {-halfWidth, bottom, halfWidth, top};
+    }
+
+    static bool depthTextCollision(Point sounding, Bounds text, Point obstacle, Bounds footprint,
+                                   double farthest, double closest) {
+        if (farthest < closest) {
+            return false;
+        }
+        // Both footprints are fixed in logical pixels. Their anchor separation
+        // is proportional to 1 / mpp, so test the common visible scale interval.
+        double minimum = 1 / farthest;
+        double maximum = 1 / closest;
+        const auto overlaps = [&](double distance, double low, double high) {
+            if (distance == 0) {
+                return low <= 0 && high >= 0;
+            }
+            const auto [enter, exit] = std::minmax({low / distance, high / distance});
+            minimum = std::max(minimum, enter);
+            maximum = std::min(maximum, exit);
+            return minimum <= maximum;
+        };
+        return overlaps(sounding.x - obstacle.x, footprint.west - text.east, footprint.east - text.west) &&
+               overlaps(sounding.y - obstacle.y, footprint.south - text.north, footprint.north - text.south);
     }
 
     void addSounding(const OGRPoint& point, Point projected, const OGRFeature& feature) {
@@ -931,6 +1115,21 @@ private:
             return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
                 static_cast<std::uint32_t>(y);
         };
+        double obstacleX{};
+        double obstacleY{};
+        for (const auto& item : depthObstacles_) {
+            obstacleX = std::max({obstacleX, std::abs(item.offsets.west), std::abs(item.offsets.east)});
+            obstacleY = std::max({obstacleY, std::abs(item.offsets.south), std::abs(item.offsets.north)});
+        }
+        std::vector<Bounds> footprints;
+        if (!depthObstacles_.empty()) {
+            footprints.reserve(soundings_.size());
+            for (const auto& sounding : soundings_) {
+                footprints.push_back(soundingTextOffsets(sounding));
+            }
+        }
+        std::unordered_multimap<std::uint64_t, const DepthObstacle*> obstacles;
+        obstacles.reserve(depthObstacles_.size());
         constexpr double closest = 0.025;
         const double initial = std::max(nativePixel_ * 1.6, closest);
         std::size_t remaining = soundings_.size();
@@ -941,6 +1140,40 @@ private:
             const auto cell = [&](Point point) {
                 return std::pair{static_cast<int>(std::floor(point.x / spacingX)),
                                  static_cast<int>(std::floor(point.y / spacingY))};
+            };
+            const auto obstacleCell = [size = 64 * mpp](double position) {
+                return static_cast<int>(std::floor(position / size));
+            };
+            obstacles.clear();
+            for (const auto& item : depthObstacles_) {
+                obstacles.emplace(key(obstacleCell(item.point.x), obstacleCell(item.point.y)), &item);
+            }
+            const auto collidesWithObstacle = [&](const Sounding& sounding, std::size_t index) {
+                if (obstacles.empty()) {
+                    return false;
+                }
+                const auto& rect = footprints[index];
+                const double xMargin = (rect.east + obstacleX) * mpp;
+                const double yMargin = (std::max(-rect.south, rect.north) + obstacleY) * mpp;
+                const int west = obstacleCell(sounding.point.x - xMargin);
+                const int east = obstacleCell(sounding.point.x + xMargin);
+                const int south = obstacleCell(sounding.point.y - yMargin);
+                const int north = obstacleCell(sounding.point.y + yMargin);
+                for (int y = south; y <= north; ++y) {
+                    for (int x = west; x <= east; ++x) {
+                        const auto [first, last] = obstacles.equal_range(key(x, y));
+                        for (auto item = first; item != last; ++item) {
+                            const auto& obstacle = *item->second;
+                            const double cutoff = obstacle.cutoff > 0 ? obstacle.cutoff : mpp;
+                            const double farthest = std::min({cutoff, mpp, sounding.scaleLimit});
+                            if (depthTextCollision(sounding.point, rect, obstacle.point, obstacle.offsets,
+                                                   farthest, closest)) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
             };
             occupied.clear();
             for (std::size_t index = 0; index < soundings_.size(); ++index) {
@@ -966,7 +1199,7 @@ private:
                             std::abs(sounding.point.y - neighbor->second.y) < spacingY;
                     }
                 }
-                if (!collision) {
+                if (!collision && !collidesWithObstacle(sounding, index)) {
                     cutoffs[index] = static_cast<float>(std::min(sounding.scaleLimit, mpp));
                     occupied.emplace(key(x, y), sounding.point);
                     --remaining;
@@ -980,8 +1213,9 @@ private:
         for (std::size_t index = 0; index < soundings_.size(); ++index) {
             if (cutoffs[index] != 0.0F) {
                 checkStop(stop_);
-                const auto& sounding = soundings_[index];
-                auto& tile = tileFor(Pass::soundings, cutoffs[index], sounding.point);
+                auto& sounding = soundings_[index];
+                sounding.visibleCutoff = cutoffs[index];
+                auto& tile = tileFor(Pass::soundings, sounding.visibleCutoff, sounding.point);
                 drawSounding(tile, sounding);
             }
         }
@@ -1490,8 +1724,13 @@ private:
         }
         if (hazardous) {
             if (const auto depth = hazardDepth(feature)) {
-                auto& label = tileFor(Pass::hazardSymbols, limit(feature, 1.5), point);
-                depthText(label, point, *depth, -15, ink);
+                const auto cutoff = limit(feature, 1.5);
+                auto& label = tileFor(Pass::hazardSymbols, cutoff, point);
+                const auto width = depthText(label, point, *depth, -15, ink);
+                if (width > 0) {
+                    const double extent = width * 0.5 + 1.5;
+                    depthObstacles_.push_back({point, {-extent, -19, extent, -3}, cutoff});
+                }
             }
         }
     }
@@ -1596,6 +1835,8 @@ private:
 
     Chart chart_;
     std::vector<LabelCandidate> labels_;
+    std::map<std::tuple<double, double, std::string>, std::size_t> signalLabels_;
+    std::vector<DepthObstacle> depthObstacles_;
     std::stop_token stop_;
     GeosContext geos_;
     const double longitude_;
