@@ -2,6 +2,17 @@
 
 Chart Experiment 3 is a C++20 Vulkan chartplotter for NOAA S-57 Electronic Navigational Charts. It downloads selected cells, preprocesses their geometry into a disk cache, and opens a north-up chart you can explore using a touchscreen or mouse. It targets Debian 13 Trixie on PCs and 64-bit Raspberry Pi 4 and 5 desktops.
 
+## Install on Debian 13 Trixie
+
+Download the `.deb` for `amd64` or `arm64` from the [latest GitHub release](https://github.com/bareboat-necessities/chart-experiment3/releases/latest). Use `dpkg --print-architecture` to check which package matches your system. Install the downloaded file with `apt`, then run `chartplotter`.
+
+```sh
+sudo apt install ./chart-experiment3_*_$(dpkg --print-architecture).deb
+chartplotter
+```
+
+The release workflow builds and installs both packages in Debian Trixie, then runs the chart loading and Vulkan smoke tests. Successful builds on `main` publish the two `.deb` files and their SHA-256 checksums as release assets.
+
 ## Build and run
 
 ```sh
@@ -75,7 +86,7 @@ For NOAA areas and cells, the viewer requests the [NOAA ENC Viewer's official S-
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 
-The native renderer builds the [Experiment 2 portrayal engine at revision `d23f689`](https://github.com/bareboat-necessities/chart-experiment2/commit/d23f6895197fabb155f7bab70c0d3fcabf0eaf11). The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
+The native renderer builds the [Experiment 2 portrayal engine at revision `6944ca3`](https://github.com/bareboat-necessities/chart-experiment2/commit/6944ca32cee3f29a27fcad5416cdc1616c4ed55a). The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
 
 | Setting | Effect |
 | --- | --- |

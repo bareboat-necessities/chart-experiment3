@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
-project(chart-experiment3 VERSION 0.1.0 LANGUAGES CXX)
+project(chart-experiment3 VERSION 0.1.0
+    DESCRIPTION "Vulkan chartplotter for NOAA electronic navigational charts"
+    HOMEPAGE_URL "https://github.com/bareboat-necessities/chart-experiment3"
+    LANGUAGES CXX)
 
 include(CTest)
 include(GNUInstallDirs)
@@ -17,7 +20,7 @@ pkg_check_modules(CATALOGUE REQUIRED IMPORTED_TARGET librsvg-2.0 lua5.4)
 
 # Compile the Chart 1-tested portrayal engine directly from its reviewed revision.
 # Experiment 3 owns the Web Mercator tiles, cache, settings and Vulkan renderer.
-set(PORTRAYAL_REVISION d23f6895197fabb155f7bab70c0d3fcabf0eaf11)
+set(PORTRAYAL_REVISION 6944ca32cee3f29a27fcad5416cdc1616c4ed55a)
 FetchContent_Declare(experiment2
     GIT_REPOSITORY https://github.com/bareboat-necessities/chart-experiment2.git
     GIT_TAG "${PORTRAYAL_REVISION}"
@@ -72,6 +75,16 @@ target_include_directories(chartplotter PRIVATE "${SHADER_DIR}")
 target_link_libraries(chartplotter PRIVATE chart-data Threads::Threads Vulkan::Vulkan PkgConfig::SDL)
 
 install(TARGETS chartplotter RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+
+set(CPACK_GENERATOR DEB)
+set(CPACK_PACKAGE_CONTACT "Bareboat Necessities <mgrouch@users.noreply.github.com>")
+set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_SECTION science)
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "ca-certificates, fonts-dejavu-core")
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "mesa-vulkan-drivers")
+include(CPack)
 
 if(BUILD_TESTING)
     add_executable(chart-tests tests/chart_tests.cpp)
