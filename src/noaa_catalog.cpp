@@ -16,6 +16,7 @@
 #include <locale>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -275,7 +276,7 @@ private:
     std::vector<Record> records_;
 };
 
-std::vector<Record> openCatalog(const fs::path& directory, bool refresh, bool offline, std::stop_token stop) {
+std::vector<Record> loadCatalog(const fs::path& directory, bool refresh, bool offline, std::stop_token stop) {
     const auto index = directory / "catalog-v1.txt";
     if ((!refresh || offline) && fs::is_regular_file(index)) {
         try {
@@ -298,6 +299,43 @@ std::vector<Record> openCatalog(const fs::path& directory, bool refresh, bool of
     const auto prepared = staged.directory / "catalog.txt";
     writeIndex(prepared, records, stop);
     fs::rename(prepared, index);
+    return records;
+}
+
+// Every viewport change selects cells, so keep the parsed index in memory
+// until its file changes. With --refresh, download the catalog once per
+// process rather than on every viewport change.
+std::shared_ptr<const std::vector<Record>> openCatalog(const fs::path& directory, bool refresh, bool offline,
+                                                       std::stop_token stop) {
+    struct Loaded {
+        std::uintmax_t size{};
+        fs::file_time_type modified{};
+        bool refreshed{};
+        std::shared_ptr<const std::vector<Record>> records;
+    };
+    static std::mutex mutex;
+    static std::map<fs::path, Loaded> loaded;
+    const auto index = directory / "catalog-v1.txt";
+    const auto identity = [&]() -> std::optional<std::pair<std::uintmax_t, fs::file_time_type>> {
+        std::error_code error;
+        const auto size = fs::file_size(index, error);
+        if (error) return std::nullopt;
+        const auto modified = fs::last_write_time(index, error);
+        if (error) return std::nullopt;
+        return std::pair{size, modified};
+    };
+    const bool download = refresh && !offline;
+    const std::scoped_lock lock(mutex);
+    auto& entry = loaded[index];
+    if (const auto current = identity(); entry.records && current &&
+        *current == std::pair{entry.size, entry.modified} && (!download || entry.refreshed)) {
+        return entry.records;
+    }
+    auto records = std::make_shared<const std::vector<Record>>(
+        loadCatalog(directory, download && !entry.refreshed, offline, stop));
+    if (const auto current = identity()) {
+        entry = {current->first, current->second, entry.refreshed || download, records};
+    }
     return records;
 }
 
@@ -528,7 +566,7 @@ NoaaArea parseNoaaArea(std::string_view coordinates) {
 std::vector<std::string> noaaCellsForArea(const NoaaArea& area, const fs::path& cacheDir, bool refresh,
                                          bool offline, std::stop_token stop) {
     const auto bounds = areaBounds(area);
-    return cellsForArea(bounds, openCatalog(cacheDir / "noaa", refresh, offline, stop), stop);
+    return cellsForArea(bounds, *openCatalog(cacheDir / "noaa", refresh, offline, stop), stop);
 }
 
 NoaaViewport noaaViewport(View view, Point logicalSize) {
@@ -557,7 +595,7 @@ std::vector<std::string> noaaCellsForViewport(const NoaaViewport& viewport, cons
                                              bool refresh, bool offline, std::stop_token stop) {
     const auto bounds = areaBounds(viewport.area);
     const auto downloads = cacheDir / "noaa";
-    auto cells = visibleCells(viewport, bounds, openCatalog(downloads, refresh, offline, stop), downloads,
+    auto cells = visibleCells(viewport, bounds, *openCatalog(downloads, refresh, offline, stop), downloads,
                               offline, stop);
     cells.resize(std::min(cells.size(), maxViewportCells));
     return cells;
@@ -568,7 +606,8 @@ NoaaViewSelection noaaCellsForViewportAndNearby(const NoaaViewport& viewport, co
                                                 unsigned prefetchNm) {
     const auto bounds = areaBounds(viewport.area);
     const auto downloads = cacheDir / "noaa";
-    const auto records = openCatalog(downloads, refresh, offline, stop);
+    const auto catalog = openCatalog(downloads, refresh, offline, stop);
+    const auto& records = *catalog;
     const auto visible = visibleCells(viewport, bounds, records, downloads, offline, stop);
     const auto center = viewport.center ? Point{viewport.center->first, viewport.center->second} : bounds.center();
     return nearestCells(center, records, visible, downloads, offline, stop, prefetchNm);

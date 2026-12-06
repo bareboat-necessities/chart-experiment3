@@ -4,6 +4,11 @@ project(chart-experiment3 VERSION 0.1.0
     HOMEPAGE_URL "https://github.com/bareboat-necessities/chart-experiment3"
     LANGUAGES CXX)
 
+# A plain `cmake -B build` should still produce an optimised chartplotter.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 include(CTest)
 include(GNUInstallDirs)
 include(FetchContent)
@@ -20,7 +25,7 @@ pkg_check_modules(CATALOGUE REQUIRED IMPORTED_TARGET librsvg-2.0 lua5.4)
 
 # Compile the Chart 1-tested portrayal engine directly from its reviewed revision.
 # Experiment 3 owns the Web Mercator tiles, cache, settings and Vulkan renderer.
-set(PORTRAYAL_REVISION 6944ca32cee3f29a27fcad5416cdc1616c4ed55a)
+set(PORTRAYAL_REVISION 6903c1394c865ce932f063c7910ad3a4119e151c)
 FetchContent_Declare(experiment2
     GIT_REPOSITORY https://github.com/bareboat-necessities/chart-experiment2.git
     GIT_TAG "${PORTRAYAL_REVISION}"
@@ -29,7 +34,7 @@ FetchContent_MakeAvailable(experiment2)
 set(PORTRAYAL_SOURCE "${experiment2_SOURCE_DIR}/src")
 
 # Share Experiment 1's raster sampler without building its standalone viewer.
-set(RELIEF_REVISION ff2e0e730b79d4f063320b3d74bf157c6280e1c0)
+set(RELIEF_REVISION 348759877b5da6a7dfa3dc03ff7468e231c9c0ce)
 FetchContent_Declare(experiment1
     GIT_REPOSITORY https://github.com/bareboat-necessities/chart-experiment1.git
     GIT_TAG "${RELIEF_REVISION}"

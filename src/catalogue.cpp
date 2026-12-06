@@ -232,7 +232,8 @@ private:
     Geometry handle(GEOSGeometry* shape = nullptr) const { return Geometry(shape, Deleter{context_}); }
 
     Geometry combine(const std::vector<std::vector<std::uint8_t>>& encoded, std::stop_token stop) {
-        auto combined = handle();
+        std::vector<Geometry> shapes;
+        shapes.reserve(encoded.size());
         for (const auto& wkb : encoded) {
             checkStop(stop);
             auto shape = handle(GEOSGeomFromWKB_buf_r(context_, wkb.data(), wkb.size()));
@@ -242,10 +243,22 @@ private:
             if (!shape) {
                 throw std::runtime_error("Cannot decode the ENC coverage geometry");
             }
-            combined = combined ? handle(GEOSUnion_r(context_, combined.get(), shape.get())) : std::move(shape);
-            if (!combined) {
-                throw std::runtime_error("Cannot combine the ENC coverage geometry");
-            }
+            shapes.push_back(std::move(shape));
+        }
+        if (shapes.size() <= 1) return shapes.empty() ? handle() : std::move(shapes.front());
+        // One cascaded union instead of re-unioning a growing result per polygon.
+        std::vector<GEOSGeometry*> parts;
+        parts.reserve(shapes.size());
+        for (auto& shape : shapes) parts.push_back(shape.release());
+        auto collection = handle(GEOSGeom_createCollection_r(context_, GEOS_GEOMETRYCOLLECTION, parts.data(),
+                                                             static_cast<unsigned>(parts.size())));
+        if (!collection) {
+            for (auto* part : parts) GEOSGeom_destroy_r(context_, part);
+            throw std::runtime_error("Cannot combine the ENC coverage geometry");
+        }
+        auto combined = handle(GEOSUnaryUnion_r(context_, collection.get()));
+        if (!combined) {
+            throw std::runtime_error("Cannot combine the ENC coverage geometry");
         }
         return combined;
     }
@@ -392,6 +405,15 @@ struct CatalogueCompiler::Impl {
     std::set<std::uint32_t> reliefFills;
 };
 
+int prepareCatalogue(const std::filesystem::path& cacheDirectory, const std::filesystem::path& catalogue,
+                     bool offline, std::stop_token stop) {
+    const auto directory = cacheDirectory / "portrayal";
+    const auto first = openAtlas(directory, catalogue, offline, ChartPalette::day, stop);
+    checkStop(stop);
+    // The archive is local now, so the remaining palettes never download.
+    return !first.cache_hit + prepare_portrayal_catalogue(directory, catalogue, true);
+}
+
 CatalogueCompiler::CatalogueCompiler(const std::filesystem::path& cacheDirectory,
                                      const std::filesystem::path& catalogue, bool offline, ChartPalette palette,
                                      std::stop_token stop)
@@ -410,11 +432,14 @@ std::string_view CatalogueCompiler::atlasDigest() const {
 Chart CatalogueCompiler::compile(const std::filesystem::path& base, const PortrayalSettings& settings,
                                  std::stop_token stop, const NativePortrayalOptions& portrayal) const {
     checkStop(stop);
-    auto patterns = read_chart1_patterns(impl_->engine.catalogue, settings);
+    // The atlas carries the prepared catalogue, so patterns and rules come
+    // from memory rather than from the catalogue archive for every cell.
+    auto patterns = read_chart1_patterns(impl_->engine, settings);
     patterns.palette = impl_->engine.colors;
     patterns.symbol_atlas = &impl_->engine;
     EncCellLayout layout;
-    auto scene = read_enc(base, &layout, &patterns, settings);
+    // The native renderer reads no per-feature information records.
+    auto scene = read_enc(base, &layout, &patterns, settings, false);
     checkStop(stop);
     if (!settings.chart_one) {
         addFogLabels(scene);
