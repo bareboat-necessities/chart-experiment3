@@ -135,7 +135,7 @@ For a Raspberry Pi, start with the cells that cover your area. State and distric
 
 | Option | Effect |
 | --- | --- |
-| `--msaa 1\|2\|4` | Limit Vulkan multisampling. Defaults to 4 where supported. Setting 1 uses less attachment memory and keeps atlas glyph filtering active. |
+| `--msaa 1\|2\|4` | Limit Vulkan multisampling. The automatic setting uses up to 4 samples for the chart and 1 for steep relief. Set 4 explicitly to retain multisampling in relief. Atlas glyph filtering also works with 1 sample. |
 | `--gpu-cache-mib MIB` | Target size of the Vulkan geometry cache. Defaults to 128 MiB. Geometry needed by the current view or in-flight frames can exceed the target. |
 | `--download-jobs COUNT` | Concurrent downloads for missing NOAA cells, from 1 to 8. Defaults to 4. The download queue gives priority to the visible area. |
 | `--prepare-jobs COUNT` | Lower the shared CPU worker limit for ENC and relief preparation. By default it uses every logical CPU available to the process except one, with a minimum of one worker. |

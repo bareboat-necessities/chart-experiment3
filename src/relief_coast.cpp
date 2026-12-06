@@ -3,6 +3,7 @@
 #include <geos_c.h>
 #include <ogr_geometry.h>
 
+#include <map>
 #include <stdexcept>
 
 namespace chart {
@@ -136,18 +137,70 @@ public:
         return ReliefMaterial::inferred;
     }
 
-    std::optional<std::vector<CoastalFace>> split(std::array<Point, 3> vertices) const {
-        if (uniform_ != ReliefMaterial::inferred) return std::vector{oriented(vertices, uniform_)};
+    std::vector<bool> cutCells(int intervals) const {
+        std::vector<bool> cells(static_cast<std::size_t>(intervals) * intervals);
+        const auto step = (tile_.east - tile_.west) / intervals;
+        const auto markRing = [&](const GEOSGeometry* ring) {
+            const auto* sequence = GEOSGeom_getCoordSeq_r(handle(), ring);
+            unsigned int count{};
+            if (!GEOSCoordSeq_getSize_r(handle(), sequence, &count)) {
+                throw std::runtime_error("Cannot read an ENC boundary ring");
+            }
+            Point prior{};
+            // Include both neighboring squares when an edge falls on a grid
+            // line. Extra candidates are cheap and go through exact clipping.
+            constexpr double margin = 0.00001;
+            const auto gridCell = [&](double v) { return static_cast<int>(std::floor(v)); };
+            for (unsigned int i = 0; i < count; ++i) {
+                Point point;
+                if (!GEOSCoordSeq_getXY_r(handle(), sequence, i, &point.x, &point.y)) {
+                    throw std::runtime_error("Cannot read an ENC boundary vertex");
+                }
+                point = {(point.x - tile_.west) / step, (tile_.north - point.y) / step};
+                if (i != 0) {
+                    const auto [minY, maxY] = std::minmax(prior.y, point.y);
+                    const double dy = point.y - prior.y;
+                    const int first = std::max(0, gridCell(minY - margin));
+                    const int last = std::min(intervals - 1, gridCell(maxY + margin));
+                    for (int row = first; row <= last; ++row) {
+                        const auto at = [&](double y) {
+                            return std::lerp(prior.x, point.x, std::clamp((y - prior.y) / dy, 0.0, 1.0));
+                        };
+                        const double a = dy == 0 ? prior.x : at(row - margin);
+                        const double b = dy == 0 ? point.x : at(row + 1 + margin);
+                        const int left = std::max(0, gridCell(std::min(a, b) - margin));
+                        const int right = std::min(intervals - 1, gridCell(std::max(a, b) + margin));
+                        for (int col = left; col <= right; ++col) cells[row * intervals + col] = true;
+                    }
+                }
+                prior = point;
+            }
+        };
+        for (const auto* area : {&land_, &water_}) {
+            if (!area->geometry) continue;
+            visitPolygons(area->geometry.get(), [&](const GEOSGeometry* polygon) {
+                markRing(GEOSGetExteriorRing_r(handle(), polygon));
+                for (int i = 0; i < GEOSGetNumInteriorRings_r(handle(), polygon); ++i) {
+                    markRing(GEOSGetInteriorRingN_r(handle(), polygon, i));
+                }
+            });
+        }
+        return cells;
+    }
+
+    std::optional<std::vector<CoastalFace>> split(std::array<Point, 3> vertices, int column, int row,
+                                                  int intervals) const {
+        const auto& [land, water] = clipBlock(column, row, intervals);
         Bounds bounds;
         for (const auto vertex : vertices) bounds.include(vertex);
-        const bool dry = land_.bounds.intersects(bounds);
-        const bool wet = water_.bounds.intersects(bounds);
+        const bool dry = land.bounds.intersects(bounds);
+        const bool wet = water.bounds.intersects(bounds);
         if (!dry && !wet) return std::nullopt;
         auto triangle = polygon(vertices);
-        if (dry && covers(land_, triangle.get())) return std::vector{oriented(vertices, ReliefMaterial::land)};
-        if (wet && covers(water_, triangle.get())) return std::vector{oriented(vertices, ReliefMaterial::water)};
-        const bool meetsLand = dry && intersects(land_, triangle.get());
-        const bool meetsWater = wet && intersects(water_, triangle.get());
+        if (dry && covers(land, triangle.get())) return std::vector{oriented(vertices, ReliefMaterial::land)};
+        if (wet && covers(water, triangle.get())) return std::vector{oriented(vertices, ReliefMaterial::water)};
+        const bool meetsLand = dry && intersects(land, triangle.get());
+        const bool meetsWater = wet && intersects(water, triangle.get());
         if (!meetsLand && !meetsWater) return std::nullopt;
 
         std::vector<CoastalFace> faces;
@@ -158,8 +211,8 @@ public:
             triangulate(overlap.get(), material, faces);
             triangle = difference(std::move(triangle), area.geometry.get());
         };
-        if (meetsLand) partition(land_, ReliefMaterial::land);
-        if (meetsWater && triangle) partition(water_, ReliefMaterial::water);
+        if (meetsLand) partition(land, ReliefMaterial::land);
+        if (meetsWater && triangle) partition(water, ReliefMaterial::water);
         if (faces.empty()) return std::nullopt;
         if (triangle) triangulate(triangle.get(), ReliefMaterial::inferred, faces);
         return faces;
@@ -175,6 +228,26 @@ public:
     }
 
 private:
+    const std::array<Area, 2>& clipBlock(int column, int row, int intervals) const {
+        constexpr int side = 8;
+        const auto key = std::tuple{column / side, row / side, intervals};
+        const auto [entry, inserted] = blocks_.try_emplace(key);
+        if (!inserted) return entry->second;
+        const double step = (tile_.east - tile_.west) / intervals;
+        const double x = tile_.west + (column / side * side) * step;
+        const double y = tile_.north - (row / side * side) * step;
+        // Keep cut triangles away from block edges so all blocks reproduce
+        // the same exact boundary, even along a shared grid edge.
+        const auto clip = polygon(corners({x - step, y - (side + 1) * step, x + (side + 1) * step, y + step}));
+        for (const auto* area : {&land_, &water_}) {
+            if (intersects(*area, clip.get())) {
+                entry->second[area == &land_ ? 0 : 1] = prepare(polygonal(checked(
+                    GEOSIntersection_r(handle(), area->geometry.get(), clip.get()), "crop coastal grid block")));
+            }
+        }
+        return entry->second;
+    }
+
     GEOSContextHandle_t handle() const { return context_.handle; }
 
     Geometry checked(GEOSGeometry* shape, const char* operation) const {
@@ -319,6 +392,7 @@ private:
     Context context_;
     Bounds tile_;
     Area land_, water_, coast_;
+    mutable std::map<std::tuple<int, int, int>, std::array<Area, 2>> blocks_;
     ReliefMaterial uniform_{ReliefMaterial::inferred};
 };
 
@@ -338,8 +412,13 @@ ReliefMaterial ReliefCoast::materialAt(Point local) const {
     return impl_ ? impl_->materialAt(local) : ReliefMaterial::inferred;
 }
 
-std::optional<std::vector<CoastalFace>> ReliefCoast::split(std::array<Point, 3> local) const {
-    return impl_ ? impl_->split(local) : std::nullopt;
+std::vector<bool> ReliefCoast::cutCells(int intervals) const {
+    return impl_ ? impl_->cutCells(intervals) : std::vector<bool>{};
+}
+
+std::optional<std::vector<CoastalFace>> ReliefCoast::split(std::array<Point, 3> local, int column, int row,
+                                                          int intervals) const {
+    return impl_ ? impl_->split(local, column, row, intervals) : std::nullopt;
 }
 
 double ReliefCoast::shorelineDistance(Point local, double limit) const {

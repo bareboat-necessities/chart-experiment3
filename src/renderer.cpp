@@ -311,6 +311,7 @@ struct ChartTransform {
     float pixelsPerMeter;
     std::uint32_t oriented;
     std::uint32_t uprightOffsets;
+    std::uint32_t reliefFill;
 };
 
 struct RasterTransform {
@@ -343,9 +344,9 @@ struct VisibleRelief {
     double shift;
 };
 
-enum class DrawPass { chart, raster, relief, reliefLine };
+enum class DrawPass { chart, raster, relief, reliefLine, reliefFill };
 
-static_assert(sizeof(ChartTransform) == 52);
+static_assert(sizeof(ChartTransform) == 56);
 static_assert(sizeof(RasterTransform) == 32);
 static_assert(sizeof(ReliefTransform) == 64);
 static_assert(sizeof(ReliefVertex) == 28);
@@ -444,10 +445,12 @@ private:
     void uploadTexture(VkCommandBuffer commands, Texture& texture) const;
     void uploadRaster(VkCommandBuffer commands);
     void prepareRelief(View view, int width, int height);
-    std::size_t recordRelief(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const;
+    std::size_t recordRelief(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height,
+                             std::span<const VisibleTile> fills) const;
     void recordRaster(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const;
     std::size_t recordNative(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height,
-                             std::span<const VisibleTile> draws, bool uprightOffsets = false) const;
+                             std::span<const VisibleTile> draws, bool uprightOffsets = false,
+                             bool reliefFill = false) const;
     std::size_t recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                             int width, int height) const;
     void readGpuTime(std::size_t frame);
@@ -491,6 +494,7 @@ private:
     VkPipelineLayout reliefLayout_{};
     VkPipeline reliefPipeline_{};
     VkPipeline reliefLinePipeline_{};
+    VkPipeline reliefFillPipeline_{};
     VkFormat depthFormat_{VK_FORMAT_UNDEFINED};
     bool reliefEnabled_{};
     std::vector<std::unique_ptr<ReliefGeometry>> reliefGeometry_;
@@ -533,6 +537,7 @@ Renderer::Impl::~Impl() {
         vkDestroyPipeline(device_, rasterPipeline_, nullptr);
         vkDestroyPipeline(device_, reliefPipeline_, nullptr);
         vkDestroyPipeline(device_, reliefLinePipeline_, nullptr);
+        vkDestroyPipeline(device_, reliefFillPipeline_, nullptr);
         vkDestroyRenderPass(device_, renderPass_, nullptr);
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
         vkDestroyPipelineLayout(device_, rasterLayout_, nullptr);
@@ -792,6 +797,8 @@ void Renderer::Impl::createTextureResources() {
 }
 
 VkSampleCountFlagBits Renderer::Impl::sampleCount(VkFormat format, VkExtent2D extent) const {
+    const unsigned limit = options_.samples ? options_.samples : reliefEnabled_ ? 1U : 4U;
+    if (limit == 1) return VK_SAMPLE_COUNT_1_BIT;
     VkImageFormatProperties properties{};
     const auto result = vkGetPhysicalDeviceImageFormatProperties(
         physical_, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
@@ -802,7 +809,7 @@ VkSampleCountFlagBits Renderer::Impl::sampleCount(VkFormat format, VkExtent2D ex
     }
     const auto supported = properties.sampleCounts & deviceProperties_.limits.framebufferColorSampleCounts;
     for (const auto count : {VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT}) {
-        if (static_cast<unsigned>(count) <= options_.samples && (supported & count)) {
+        if (static_cast<unsigned>(count) <= limit && (supported & count)) {
             return count;
         }
     }
@@ -829,11 +836,13 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     vkDestroyPipeline(device_, rasterPipeline_, nullptr);
     vkDestroyPipeline(device_, reliefPipeline_, nullptr);
     vkDestroyPipeline(device_, reliefLinePipeline_, nullptr);
+    vkDestroyPipeline(device_, reliefFillPipeline_, nullptr);
     vkDestroyRenderPass(device_, renderPass_, nullptr);
     pipeline_ = {};
     rasterPipeline_ = {};
     reliefPipeline_ = {};
     reliefLinePipeline_ = {};
+    reliefFillPipeline_ = {};
     renderPass_ = {};
 
     VkAttachmentDescription colorAttachment{};
@@ -899,6 +908,7 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     if (hasDepth) {
         createDrawPipeline(format, DrawPass::relief, reliefPipeline_);
         createDrawPipeline(format, DrawPass::reliefLine, reliefLinePipeline_);
+        createDrawPipeline(format, DrawPass::reliefFill, reliefFillPipeline_);
     }
 }
 
@@ -906,6 +916,7 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
     using Words = std::span<const std::uint32_t>;
     const bool rasterOverlay = pass == DrawPass::raster;
     const bool reliefLine = pass == DrawPass::reliefLine;
+    const bool reliefFill = pass == DrawPass::reliefFill;
     const bool relief = pass == DrawPass::relief || reliefLine;
     const Shader vertex(device_, relief ? Words(relief_vert_spv)
                                         : rasterOverlay ? Words(raster_vert_spv) : Words(chart_vert_spv));
@@ -914,6 +925,9 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
     const VkBool32 srgbTarget = srgbFormat(format);
     const VkSpecializationMapEntry map{0, 0, sizeof(srgbTarget)};
     const VkSpecializationInfo specialization{1, &map, sizeof(srgbTarget), &srgbTarget};
+    const std::array<VkBool32, 2> fillConstants{srgbTarget, VK_TRUE};
+    const std::array fillMap{map, VkSpecializationMapEntry{1, sizeof(VkBool32), sizeof(VkBool32)}};
+    const VkSpecializationInfo fillSpecialization{2, fillMap.data(), sizeof(fillConstants), fillConstants.data()};
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -924,7 +938,7 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment.module;
     stages[1].pName = "main";
-    stages[1].pSpecializationInfo = &specialization;
+    stages[1].pSpecializationInfo = reliefFill ? &fillSpecialization : &specialization;
 
     const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
     const VkVertexInputBindingDescription reliefBinding{0, sizeof(ReliefVertex), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -963,11 +977,12 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     multisample.rasterizationSamples = samples_;
     auto depth = vkInfo<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-    depth.depthTestEnable = relief;
+    depth.depthTestEnable = relief || reliefFill;
     depth.depthWriteEnable = relief && !reliefLine;
-    depth.depthCompareOp = reliefLine ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
+    depth.depthCompareOp = reliefFill ? VK_COMPARE_OP_EQUAL :
+                          reliefLine ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState attachment{};
-    attachment.blendEnable = VK_TRUE;
+    attachment.blendEnable = pass != DrawPass::relief;
     attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
     attachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     attachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -1433,8 +1448,8 @@ void Renderer::Impl::prepareRelief(View view, int width, int height) {
 }
 
 std::size_t Renderer::Impl::recordRelief(VkCommandBuffer commands, View view, ViewBasis basis,
-                                        int width, int height) const {
-    if (visibleRelief_.empty()) return 0;
+                                        int width, int height, std::span<const VisibleTile> fills) const {
+    if (visibleRelief_.empty()) return recordNative(commands, view, basis, width, height, fills, false, true);
     const auto radians = view.tilt * std::numbers::pi / 180.0;
     const auto right = static_cast<float>(basis.horizontal.x);
     const auto forward = static_cast<float>(basis.horizontal.y);
@@ -1471,6 +1486,10 @@ std::size_t Renderer::Impl::recordRelief(VkCommandBuffer commands, View view, Vi
         ++terrainDraws;
     }
 
+    // A fill at the cleared depth can shade only samples left uncovered by
+    // terrain. Draw it before the translucent charted shoreline.
+    const auto fillDraws = recordNative(commands, view, basis, width, height, fills, false, true);
+
     // Give all terrain tiles a chance to occlude the charted shoreline before drawing it.
     std::size_t shorelineDraws{};
     for (auto draw : visibleRelief_) {
@@ -1484,7 +1503,7 @@ std::size_t Renderer::Impl::recordRelief(VkCommandBuffer commands, View view, Vi
         vkCmdDraw(commands, static_cast<std::uint32_t>(mesh.shorelines.size()), 1, 0, 0);
         ++shorelineDraws;
     }
-    return terrainDraws + shorelineDraws;
+    return terrainDraws + fillDraws + shorelineDraws;
 }
 
 void Renderer::Impl::selectTiles(View view, int width, int height) {
@@ -1799,9 +1818,7 @@ std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t 
     const auto native = std::span<const VisibleTile>{visible_};
     std::size_t draws{};
     if (usesRelief(view)) {
-        // Keep planar area colors in relief gaps, then draw only the selected annotations.
-        draws += recordNative(commands, view, basis, width, height, native.first(reliefAreaCount_));
-        draws += recordRelief(commands, view, basis, width, height);
+        draws += recordRelief(commands, view, basis, width, height, native.first(reliefAreaCount_));
         draws += recordNative(commands, view, basis, width, height, native.subspan(reliefAreaCount_), true);
     } else {
         draws = recordNative(commands, view, basis, width, height, native);
@@ -1812,9 +1829,10 @@ std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t 
 }
 
 std::size_t Renderer::Impl::recordNative(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height,
-                                        std::span<const VisibleTile> draws, bool uprightOffsets) const {
+                                        std::span<const VisibleTile> draws, bool uprightOffsets, bool reliefFill) const {
     if (draws.empty()) return 0;
-    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                      reliefFill && reliefFillPipeline_ ? reliefFillPipeline_ : pipeline_);
     vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                             0, 1, &symbolTexture_->descriptor, 0, nullptr);
     const double scaleX = 2.0 / (width * view.metersPerPixel);
@@ -1851,7 +1869,7 @@ std::size_t Renderer::Impl::recordNative(VkCommandBuffer commands, View view, Vi
             {2.0F / static_cast<float>(width), -2.0F / static_cast<float>(height)},
             {static_cast<float>(basis.horizontal.x), static_cast<float>(basis.horizontal.y)},
             {static_cast<float>(basis.vertical.x), static_cast<float>(basis.vertical.y)},
-            static_cast<float>(1.0 / view.metersPerPixel), oriented, uprightOffsets ? 1U : 0U};
+            static_cast<float>(1.0 / view.metersPerPixel), oriented, uprightOffsets ? 1U : 0U, reliefFill ? 1U : 0U};
         vkCmdPushConstants(commands, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
         vkCmdDraw(commands, count, 1, firstVertex, 0);
         ++drawCount;
@@ -1959,9 +1977,9 @@ bool Renderer::Impl::draw(View view) {
         (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) {
         return false;
     }
-    const bool needRelief = usesRelief(view) && !reliefGeometry_.empty();
-    if (!reliefEnabled_ && needRelief) {
-        reliefEnabled_ = true;
+    const bool needRelief = usesRelief(view);
+    if (needRelief != reliefEnabled_ && (needRelief || options_.samples == 0)) {
+        reliefEnabled_ = needRelief;
         swapchainDirty_ = true;
     } else if (swapchainDirty_) {
         reliefEnabled_ = needRelief;

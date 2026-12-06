@@ -135,6 +135,7 @@ struct ElevationGrid {
     std::vector<float> elevation;
     std::vector<float> dry;
     std::vector<float> wet;
+    std::vector<ReliefMaterial> material;
 
     std::uint32_t index(int x, int y) const { return static_cast<std::uint32_t>(y * width + x); }
 
@@ -174,13 +175,14 @@ struct ElevationGrid {
 float coastalHeight(float height, const ReliefCoast& coast, Point position, double step) {
     // Taper the display surface to the shared charted coast. Leave measured
     // heights to the observation pass, including drying heights on water.
+    if (!std::isfinite(height) || height == 0) return 0.0F;
     const auto fraction = coast.shorelineDistance(position, step) / step;
     const auto weight = fraction * fraction * (3 - 2 * fraction);
-    return std::isfinite(height) ? static_cast<float>(height * weight) : 0.0F;
+    return static_cast<float>(height * weight);
 }
 
 ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int intervals, std::stop_token stop,
-                     const ReliefCoast& coast) {
+                     const ReliefCoast& coast, const std::vector<bool>& cut) {
     const auto step = (tile.east - tile.west) / intervals;
     const bool modulate = std::ranges::any_of(rasters, [](const ReliefRaster& source) {
         return source.kind == ReliefRasterKind::encDepth;
@@ -196,11 +198,20 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
     const auto position = [step, halo, intervals](int x, int y) {
         return Point{(x - halo - intervals * 0.5) * step, (intervals * 0.5 + halo - y) * step};
     };
+    const auto cell = [&](int x, int y) {
+        return cut[static_cast<std::size_t>(y) * intervals + x];
+    };
     if (!coast.empty()) {
         for (int y = 0; y < width; ++y) {
             if (stop.stop_requested()) return {};
             for (int x = 0; x < width; ++x) {
-                material[static_cast<std::size_t>(y) * width + x] = coast.materialAt(position(x, y));
+                const int col = x - halo, row = y - halo;
+                const auto i = static_cast<std::size_t>(y) * width + x;
+                // A horizontal grid edge can only cross a ring in a square
+                // touching the edge. Reuse the previous classification elsewhere.
+                const bool reuse = !cut.empty() && col > 0 && col <= intervals && row > 0 && row < intervals &&
+                                   !cell(col - 1, row - 1) && !cell(col - 1, row);
+                material[i] = reuse ? material[i - 1] : coast.materialAt(position(x, y));
             }
         }
     }
@@ -269,12 +280,13 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
         return missing;
     };
     const int gridWidth = intervals + 3;
-    ElevationGrid grid{gridWidth, step, {}, {}, {}};
+    ElevationGrid grid{gridWidth, step, {}, {}, {}, {}};
     const auto gridSize = static_cast<std::size_t>(gridWidth) * gridWidth;
     grid.elevation.reserve(gridSize);
     if (!coast.empty()) {
         grid.dry.reserve(gridSize);
         grid.wet.reserve(gridSize);
+        grid.material.reserve(gridSize);
     }
     for (int y = halo - 1; y <= intervals + halo + 1; ++y) {
         if (stop.stop_requested()) return {};
@@ -297,8 +309,14 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
                     std::isfinite(depth) ? depth : regional[i] <= 0 ? regional[i] : missing;
                 grid.dry.push_back(dry);
                 grid.wet.push_back(wet);
+                grid.material.push_back(kind);
                 if (kind != ReliefMaterial::inferred) {
-                    height = coastalHeight(kind == ReliefMaterial::land ? dry : wet, coast, position(x, y), step);
+                    const int col = x - halo, row = y - halo;
+                    const bool nearCoast = cut.empty() || col <= 0 || col >= intervals || row <= 0 || row >= intervals ||
+                        cell(col - 1, row - 1) || cell(col, row - 1) || cell(col - 1, row) || cell(col, row);
+                    const float elevation = kind == ReliefMaterial::land ? dry : wet;
+                    height = nearCoast ? coastalHeight(elevation, coast, position(x, y), step) :
+                             std::isfinite(elevation) ? elevation : 0.0F;
                 }
             }
             grid.elevation.push_back(height);
@@ -398,12 +416,12 @@ public:
     RefinedSurface(ReliefMesh& mesh, const ElevationGrid& grid)
         : mesh_(mesh), grid_(grid), side_(grid.width - 3), half_(side_ * grid.step * 0.5) {}
 
-    void partition(const ReliefCoast& coast, std::stop_token stop) {
+    void partition(const ReliefCoast& coast, const std::vector<bool>& cut, std::stop_token stop) {
         for (int cell = 0; cell < side_ * side_; ++cell) {
             if (stop.stop_requested()) return;
+            if (!cut[cell]) continue;
             const auto faces = grid_.faces(cell % side_ + 1, cell / side_ + 1);
             std::vector<Face> pieces;
-            bool changed = false;
             for (const auto gridFace : faces) {
                 const auto face = meshFace(grid_, gridFace);
                 std::array<Point, 3> points;
@@ -411,21 +429,26 @@ public:
                     const auto& vertex = mesh_.vertices[face[i]];
                     points[i] = {vertex.x, vertex.y};
                 }
-                if (const auto split = coast.split(points)) {
-                    changed = true;
+                if (const auto split = coast.split(points, cell % side_, cell / side_, side_)) {
                     for (const auto& piece : *split) {
                         if (piece.material == ReliefMaterial::inferred && !grid_.available(gridFace)) continue;
                         Face indices;
                         for (std::size_t i = 0; i < indices.size(); ++i) {
                             indices[i] = coastVertex(piece.points[i], piece.material, coast);
                         }
-                        pieces.push_back(indices);
+                        if (indices[0] != indices[1] && indices[1] != indices[2] && indices[2] != indices[0]) {
+                            pieces.push_back(indices);
+                        }
                     }
                 } else if (grid_.available(gridFace)) {
-                    pieces.push_back(face);
+                    Face inferred;
+                    for (std::size_t i = 0; i < inferred.size(); ++i) {
+                        inferred[i] = coastVertex(points[i], ReliefMaterial::inferred, coast);
+                    }
+                    pieces.push_back(inferred);
                 }
             }
-            if (changed) refinements_.emplace(cell, std::move(pieces));
+            refinements_.emplace(cell, std::move(pieces));
         }
     }
 
@@ -553,6 +576,12 @@ private:
 
     std::uint32_t coastVertex(Point point, ReliefMaterial material, const ReliefCoast& coast) {
         const auto x = static_cast<float>(point.x), y = static_cast<float>(point.y);
+        const auto gridPoint = gridPosition(point);
+        const int col = std::clamp(static_cast<int>(std::lround(gridPoint.x)), 0, side_);
+        const int row = std::clamp(static_cast<int>(std::lround(gridPoint.y)), 0, side_);
+        const auto regularIndex = static_cast<std::uint32_t>(row * (side_ + 1) + col);
+        const auto& regular = mesh_.vertices[regularIndex];
+        if (regular.x == x && regular.y == y && regular.material == material) return regularIndex;
         const auto index = static_cast<std::uint32_t>(mesh_.vertices.size());
         const auto [entry, inserted] = coastVertices_.try_emplace(std::tuple{x, y, material}, index);
         if (!inserted) return entry->second;
@@ -784,7 +813,9 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
     if (stop.stop_requested()) return {};
     const ReliefCoast coast(tile, surfaceMasks, stop);
     if (rasters.empty() && coast.empty()) return shorelineWithoutSurface(tile, shorelines, stop);
-    const auto grid = sample(tile, rasters, gridIntervals, stop, coast);
+    const auto cut = coast.uniformMaterial() == ReliefMaterial::inferred ? coast.cutCells(gridIntervals) :
+                     std::vector<bool>{};
+    const auto grid = sample(tile, rasters, gridIntervals, stop, coast, cut);
     if (stop.stop_requested()) return {};
     const auto normal = normals(grid, stop);
     if (stop.stop_requested()) return {};
@@ -794,7 +825,6 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
     mesh.indices.reserve(static_cast<std::size_t>(gridIntervals) * gridIntervals * 6);
     mesh.minimumElevation = std::numeric_limits<float>::infinity();
     mesh.maximumElevation = -std::numeric_limits<float>::infinity();
-    const auto material = coast.uniformMaterial();
     for (int y = 1; y <= gridIntervals + 1; ++y) {
         if (stop.stop_requested()) return {};
         for (int x = 1; x <= gridIntervals + 1; ++x) {
@@ -815,11 +845,12 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
             }
             mesh.vertices.push_back({static_cast<float>((x - 1) * grid.step - width * 0.5),
                 static_cast<float>(height * 0.5 - (y - 1) * grid.step), valid ? elevation : 0,
-                static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz), material});
+                static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz),
+                grid.material.empty() ? ReliefMaterial::inferred : grid.material[index]});
         }
     }
     RefinedSurface surface(mesh, grid);
-    if (!coast.empty() && material == ReliefMaterial::inferred) surface.partition(coast, stop);
+    if (!cut.empty()) surface.partition(coast, cut, stop);
     for (const auto& control : controls) {
         if (stop.stop_requested()) return {};
         surface.add(control);

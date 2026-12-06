@@ -93,7 +93,7 @@ constexpr std::string_view usage =
     "  --soundings on|off       Show depth soundings (default on)\n"
     "\nPerformance options\n"
     "  --profile                 Report preparation workers and Vulkan timings and allocations\n"
-    "  --msaa 1|2|4              Maximum antialiasing sample count (default 4)\n"
+    "  --msaa 1|2|4              Maximum sample count (automatic defaults to 4 for charts, 1 for relief)\n"
     "  --gpu-cache-mib MIB       GPU geometry cache target (default 128)\n"
     "  --download-jobs COUNT     Concurrent NOAA downloads (1–8, default 4)\n"
     "  --prepare-jobs COUNT      Limit CPU workers shared by ENC and relief preparation\n"

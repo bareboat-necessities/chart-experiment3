@@ -20,6 +20,7 @@ layout(push_constant) uniform Transform {
     float pixelsPerMeter;
     uint oriented;
     uint uprightOffsets;
+    uint reliefFill;
 } transform;
 
 vec3 toLinear(vec3 srgb) {
@@ -45,9 +46,18 @@ void main() {
         // atlas text, soundings and aid symbols stay upright at their anchors.
         if (transform.uprightOffsets == 0u && (uv.x < 0.0 || offsetScale > 0.0)) offset = cameraSpace(offset);
     }
+    vec3 ink = rgba.rgb;
+    float depth = 0.0;
+    if (transform.reliefFill != 0u) {
+        // Keep chart area boundaries and hues in gaps without the saturated
+        // flat-chart colors appearing as bright patches through the relief.
+        float gray = dot(ink, vec3(0.25, 0.5, 0.25));
+        ink = mix(vec3(gray), ink, 0.375);
+        depth = 1.0;
+    }
     gl_Position = vec4(transform.tileCenter + projected * transform.worldToClip +
-                       offset * transform.pixelToClip, 0.0, 1.0);
-    color = vec4(srgbTarget ? toLinear(rgba.rgb) : rgba.rgb, rgba.a);
+                       offset * transform.pixelToClip, depth, 1.0);
+    color = vec4(srgbTarget ? toLinear(ink) : ink, rgba.a);
     texturePosition = uv;
     usesAtlas = uv.x >= 0.0 ? 1u : 0u;
 }

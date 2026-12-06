@@ -13,7 +13,8 @@ namespace chart {
 struct ReliefMesh;
 
 struct RendererOptions {
-    unsigned samples{4};
+    // Zero uses the automatic sample count for the current view.
+    unsigned samples{};
     unsigned cacheMiB{128};
     bool profile{};
 };

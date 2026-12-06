@@ -1,5 +1,7 @@
 #version 450
 
+layout(early_fragment_tests) in;
+
 layout(location = 0) in vec4 color;
 layout(location = 1) in vec2 texturePosition;
 layout(location = 2) flat in uint usesAtlas;
@@ -7,6 +9,7 @@ layout(location = 0) out vec4 outputColor;
 
 layout(set = 0, binding = 0) uniform sampler2D symbolAtlas;
 layout(constant_id = 0) const bool srgbTarget = false;
+layout(constant_id = 1) const bool solidAreaFill = false;
 
 vec3 toLinear(vec3 srgb) {
     return mix(pow((srgb + 0.055) / 1.055, vec3(2.4)), srgb / 12.92,
@@ -48,6 +51,10 @@ vec4 sampleAtlas(vec2 position, vec2 dx, vec2 dy) {
 }
 
 void main() {
+    if (solidAreaFill) {
+        outputColor = color;
+        return;
+    }
     vec2 dx = dFdx(texturePosition);
     vec2 dy = dFdy(texturePosition);
     outputColor = color;

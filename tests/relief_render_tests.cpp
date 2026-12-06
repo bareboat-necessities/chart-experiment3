@@ -20,6 +20,7 @@ constexpr int width = 640;
 constexpr int height = 400;
 
 constexpr auto areaColor = chart::color(32, 64, 96);
+constexpr auto reliefAreaColor = chart::color(52, 64, 76);
 constexpr auto labelColor = chart::color(250, 0, 250);
 constexpr auto soundingColor = chart::color(0, 250, 250);
 constexpr auto otherSymbolColor = chart::color(250, 110, 0);
@@ -139,7 +140,8 @@ void testDecluttering(chart::Renderer& renderer, const chart::Chart& chart) {
 
     for (const double rotation : {0.0, 90.0}) {
         const auto close = snapshot(renderer, {{0, 0}, 2, rotation, 80});
-        expect(hasColor(close, areaColor), "A planar chart area should fill gaps outside the DEM");
+        expect(hasColor(close, reliefAreaColor) && !hasColor(close, areaColor),
+               "A muted chart area should fill gaps in the relief");
         expect(hasColor(close, labelColor), "A geographical label should remain visible at close range");
         expect(!hasColor(close, soundingColor) && !hasColor(close, otherSymbolColor),
                "Soundings and unselected symbols should stay hidden at close range");
@@ -150,7 +152,7 @@ void testDecluttering(chart::Renderer& renderer, const chart::Chart& chart) {
 
     renderer.setRelief({});
     const auto noDem = snapshot(renderer, {{0, 0}, 2, 0, 80});
-    expect(hasColor(noDem, areaColor) && hasColor(noDem, labelColor) &&
+    expect(hasColor(noDem, reliefAreaColor) && hasColor(noDem, labelColor) &&
            !hasColor(noDem, soundingColor) && !hasColor(noDem, otherSymbolColor),
            "Steep relief decluttering should also apply while the DEM is unavailable");
     renderer.removeChart(chart);
