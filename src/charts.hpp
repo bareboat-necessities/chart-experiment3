@@ -12,6 +12,8 @@
 
 namespace chart {
 
+class PreparationPool;
+
 struct ChartSources {
     std::filesystem::path cacheDirectory;
     std::vector<std::string> noaaCells;
@@ -38,24 +40,13 @@ std::filesystem::path defaultCacheDirectory();
 // Keep the compiler and atlas for successive loads with the same cache and portrayal settings.
 class ChartLoader {
 public:
-    ChartLoader();
+    explicit ChartLoader(PreparationPool& pool);
     ~ChartLoader();
 
     void stream(const ChartSources& sources, const std::function<void(Chart)>& onChart,
                 const std::function<void(LoadProgress)>& onProgress, std::stop_token stop);
-    bool warmNoaa(const ChartSources& sources, const std::string& cell, std::stop_token stop);
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
-
-// Downloads ahead in queue order. A single compiler consumes results in that same order.
-class NoaaDownloads {
-public:
-    NoaaDownloads(const ChartSources& sources, const std::vector<std::string>& cells, std::stop_token stop);
-    ~NoaaDownloads();
-    bool wait(std::size_t index);
+    void warmNoaa(const ChartSources& sources, const std::vector<std::string>& cells,
+                  const std::function<void(const std::string&)>& onWarmed, std::stop_token stop);
 
 private:
     struct Impl;
@@ -65,6 +56,7 @@ private:
 // Callbacks run on the calling thread. Successfully prepared cells are offered
 // before any later error is reported. A stop request ends the stream quietly.
 void streamCharts(const ChartSources& sources, const std::function<void(Chart)>& onChart,
-                  const std::function<void(LoadProgress)>& onProgress = {}, std::stop_token stop = {});
+                  const std::function<void(LoadProgress)>& onProgress = {}, std::stop_token stop = {},
+                  PreparationPool* pool = nullptr);
 
 } // namespace chart

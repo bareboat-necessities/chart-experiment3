@@ -69,10 +69,15 @@ add_library(chart-data STATIC
     "${RELIEF_SOURCE}/elevation_raster.cpp" "${RELIEF_SOURCE}/terrain.cpp" "${RELIEF_SOURCE}/enc_features.cpp"
     src/catalogue.cpp
     src/cache.cpp src/enc.cpp src/enc_signals.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
-    src/navigation.cpp src/charts.cpp src/png_snapshot.cpp src/enc_relief.cpp src/relief_loader.cpp src/relief_mesh.cpp)
+    src/navigation.cpp src/charts.cpp src/png_snapshot.cpp src/enc_relief.cpp src/relief_loader.cpp src/relief_mesh.cpp
+    src/gdal_registration.cpp src/preparation_pool.cpp)
 target_include_directories(chart-data PUBLIC src "${PORTRAYAL_SOURCE}" PRIVATE "${RELIEF_SOURCE}")
 set_source_files_properties(src/catalogue.cpp PROPERTIES COMPILE_DEFINITIONS
     "EXPERIMENT2_ENC_HEADER=\"${PORTRAYAL_SOURCE}/enc.hpp\"")
+# These pinned sources still register GDAL on each call. Use the same one-time
+# registration as the local preparation code when compiling them for this app.
+set_source_files_properties("${PORTRAYAL_SOURCE}/enc.cpp" "${RELIEF_SOURCE}/elevation_raster.cpp"
+    "${RELIEF_SOURCE}/terrain.cpp" PROPERTIES COMPILE_DEFINITIONS "GDALAllRegister=chartRegisterGdalDrivers")
 target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA PkgConfig::CATALOGUE OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
 
 # Bump the mesh generation when the stored format, projection or portrayal changes.
@@ -110,4 +115,8 @@ if(BUILD_TESTING)
     add_test(NAME relief-tests COMMAND relief-tests)
     add_executable(relief-render-tests tests/relief_render_tests.cpp)
     target_link_libraries(relief-render-tests PRIVATE chart-renderer)
+    add_executable(preparation-pool-tests tests/preparation_pool_tests.cpp)
+    target_link_libraries(preparation-pool-tests PRIVATE chart-data Threads::Threads)
+    add_test(NAME preparation-pool-tests COMMAND preparation-pool-tests)
+    set_tests_properties(preparation-pool-tests PROPERTIES TIMEOUT 15)
 endif()

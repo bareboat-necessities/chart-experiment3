@@ -3,6 +3,7 @@
 #include "enc_relief.hpp"
 #include "navigation.hpp"
 #include "noaa.hpp"
+#include "preparation_pool.hpp"
 
 #include <array>
 #include <cerrno>
@@ -278,17 +279,20 @@ ReliefSelection selectReliefTiles(View view, Point logicalSize, unsigned prefetc
 
 class ReliefLoader::Impl {
 public:
-    Impl(fs::path cacheDirectory, bool offline, bool viewportOnly, unsigned prefetchNm,
+    Impl(PreparationPool& preparation, fs::path cacheDirectory, bool offline, bool viewportOnly, unsigned prefetchNm,
          std::function<void()> wake)
-        : cache_(std::move(cacheDirectory)), offline_(offline),
+        : preparation_(preparation), cache_(std::move(cacheDirectory)), offline_(offline), viewportOnly_(viewportOnly),
           prefetchNm_(viewportOnly ? 0 : prefetchNm), wake_(std::move(wake)) {
         for (std::size_t i = 0; i < sources.size(); ++i) {
             downloaders_[i] = std::jthread([this, i](std::stop_token stop) { load(i, stop); });
         }
-        preparer_ = std::jthread([this](std::stop_token stop) { prepare(stop); });
     }
 
-    ~Impl() { cancel(); }
+    ~Impl() {
+        cancel();
+        std::unique_lock lock(mutex_);
+        changed_.wait(lock, [&] { return preparing_ == 0; });
+    }
 
     bool request(View view, Point size, bool encBusy, bool enabled, std::span<const EncReliefCell> cells) {
         const auto selection = enabled ? selectReliefTiles(view, size, prefetchNm_) : ReliefSelection{};
@@ -314,8 +318,6 @@ public:
                 const bool onScreen = std::ranges::binary_search(visible, id);
                 if (!onScreen && tile->visible) {
                     tile->prepareStop.request_stop();
-                    tile->prepared = {};
-                    tile->mesh.reset();
                 }
                 tile->visible = onScreen;
                 next.emplace(id, tile);
@@ -350,6 +352,9 @@ public:
             });
             for (const auto& [distance, candidate] : candidates) {
                 const auto& cell = *candidate;
+                if (std::ranges::any_of(enc_, [&](const auto& selected) {
+                    return selected->cell.name == cell.name;
+                })) continue;
                 const auto found = std::ranges::find_if(oldEnc, [&](const auto& retained) {
                     return retained->cell.name == cell.name;
                 });
@@ -361,6 +366,7 @@ public:
             if (std::ranges::find(enc_, cell) == enc_.end()) cell->stop.request_stop();
         }
         if (changed || enc_ != oldEnc) publish();
+        schedulePreparation();
         changed_.notify_all();
         return changed;
     }
@@ -385,7 +391,6 @@ public:
         }
         for (const auto& cell : enc_) cell->stop.request_stop();
         for (auto& worker : downloaders_) worker.request_stop();
-        preparer_.request_stop();
         changed_.notify_all();
     }
 
@@ -450,6 +455,20 @@ private:
         return !std::ranges::equal(tile.prepared, rasters, {}, std::identity{}, &ReliefRaster::path);
     }
 
+    bool canPrepareMesh(const Tile& tile) const {
+        // Headless preparation and snapshots consume the final mesh. Let
+        // independent tile downloads and ENC rasters settle first so the
+        // same mesh does not have to be built once per incoming source.
+        if (!viewportOnly_) return true;
+        if (std::ranges::any_of(tile.parts, [](const auto& part) { return part.phase != Phase::done; })) {
+            return false;
+        }
+        const auto bounds = reliefTileBounds(tile.id);
+        return std::ranges::none_of(enc_, [&](const auto& cell) {
+            return !cell->done && intersects(cell->cell.bounds, bounds);
+        });
+    }
+
     bool ready() const {
         return std::ranges::all_of(enc_, [](const auto& cell) { return cell->done; }) &&
                std::ranges::all_of(visible_, [&](ReliefTile id) {
@@ -460,13 +479,14 @@ private:
     }
 
     void publish() {
+        const bool notify = !update_;
         update_.emplace();
         update_->visible = visible_;
         update_->ready = ready();
         for (const auto id : visible_) {
             if (const auto& mesh = tiles_.at(id)->mesh) update_->meshes.emplace_back(id, mesh);
         }
-        if (wake_) wake_();
+        if (notify && wake_) wake_();
     }
 
     std::shared_ptr<Tile> nextPart(std::size_t source) {
@@ -531,13 +551,14 @@ private:
             const bool missing = available && !offline_ && ((checking && !exact) || token.stop_requested());
             part.phase = missing ? Phase::missing : Phase::done;
             if (tile->visible && ready()) publish();
+            schedulePreparation();
             changed_.notify_all();
         }
     }
 
     std::shared_ptr<Tile> nextMesh() {
         for (const auto& tile : ordered_) {
-            if (!tile->visible) continue;
+            if (!tile->visible || preparingTiles_.contains(tile->id) || !canPrepareMesh(*tile)) continue;
             if (needsMesh(*tile, inputs(*tile))) return tile;
         }
         return {};
@@ -545,91 +566,132 @@ private:
 
     std::shared_ptr<EncPart> nextEnc() {
         if (encBusy_) return {};
-        const auto found = std::ranges::find_if(enc_, [](const auto& cell) { return !cell->done; });
+        const auto found = std::ranges::find_if(enc_, [&](const auto& cell) {
+            return !cell->done && !preparingCells_.contains(cell->cell.name);
+        });
         return found != enc_.end() ? *found : nullptr;
     }
 
-    void prepareEnc(std::unique_lock<std::mutex>& lock, const std::shared_ptr<EncPart>& cell,
-                    std::stop_token shutdown) {
-        cell->stop = std::stop_source{};
+    // The coordinator, download workers and finishing jobs call this with
+    // mutex_ held. No preparation worker waits for a download or another job.
+    void schedulePreparation() {
+        while (!cancelled_ && preparing_ < preparation_.size()) {
+            if (auto tile = nextMesh()) {
+                tile->prepareStop = std::stop_source{};
+                preparingTiles_.insert(tile->id);
+                try {
+                    preparation_.post(PreparationPriority::visibleRelief, [this, tile] { prepareMesh(*tile); });
+                } catch (...) {
+                    preparingTiles_.erase(tile->id);
+                    throw;
+                }
+            } else if (auto cell = nextEnc()) {
+                cell->stop = std::stop_source{};
+                preparingCells_.insert(cell->cell.name);
+                try {
+                    preparation_.post(PreparationPriority::visibleRelief, [this, cell] { prepareEnc(cell); });
+                } catch (...) {
+                    preparingCells_.erase(cell->cell.name);
+                    throw;
+                }
+            } else {
+                break;
+            }
+            ++preparing_;
+        }
+    }
+
+    void preparationFinished() {
+        --preparing_;
+        changed_.notify_all();
+        schedulePreparation();
+    }
+
+    void prepareEnc(const std::shared_ptr<EncPart>& cell) {
         const auto token = cell->stop.get_token();
-        const std::stop_callback cancelCell(shutdown, [source = cell->stop]() mutable { source.request_stop(); });
-        lock.unlock();
         std::optional<ReliefRaster> raster;
         try {
-            raster = prepareEncRelief(cache_, cell->cell.name, token);
+            if (!token.stop_requested()) raster = prepareEncRelief(cache_, cell->cell.name, token);
         } catch (const std::exception& error) {
             if (!token.stop_requested()) std::cerr << "ENC relief " << cell->cell.name << ": " << error.what() << '\n';
         }
-        lock.lock();
-        if (!token.stop_requested() && std::ranges::find(enc_, cell) != enc_.end()) {
+        const std::lock_guard lock(mutex_);
+        if (!cancelled_ && !token.stop_requested() && std::ranges::find(enc_, cell) != enc_.end()) {
             cell->raster = std::move(raster);
             cell->done = true;
             if (ready()) publish();
-            changed_.notify_all();
         }
+        preparingCells_.erase(cell->cell.name);
+        preparationFinished();
     }
 
-    void prepare(std::stop_token shutdown) {
+    void prepareMesh(Tile& tile) {
         std::unique_lock lock(mutex_);
-        std::shared_ptr<Tile> tile;
-        std::shared_ptr<EncPart> cell;
-        bool warned = false;
-        while (changed_.wait(lock, shutdown, [&] { return (tile = nextMesh()) || (cell = nextEnc()); })) {
-            if (shutdown.stop_requested()) return;
-            if (!tile) {
-                prepareEnc(lock, cell, shutdown);
-                continue;
-            }
-            const auto rasters = inputs(*tile);
-            const auto id = tile->id;
-            tile->prepareStop = std::stop_source{};
-            const auto token = tile->prepareStop.get_token();
-            const std::stop_callback cancelMesh(shutdown, [source = tile->prepareStop]() mutable { source.request_stop(); });
+        const auto token = tile.prepareStop.get_token();
+        if (!cancelled_ && !token.stop_requested() && active(tile) && tile.visible && canPrepareMesh(tile)) {
+            // Collect the newest inputs as the task starts. A fast-arriving
+            // second raster can refine the mesh without building it twice.
+            const auto rasters = inputs(tile);
             lock.unlock();
             std::shared_ptr<const ReliefMesh> mesh;
+            std::string error;
             try {
                 if (!rasters.empty()) {
-                    auto result = prepareReliefMesh(reliefTileBounds(id), rasters, meshIntervals, token);
+                    auto result = prepareReliefMesh(reliefTileBounds(tile.id), rasters, meshIntervals, token);
                     if (!result.indices.empty()) mesh = std::make_shared<ReliefMesh>(std::move(result));
                 }
-            } catch (const std::exception& error) {
-                if (!token.stop_requested() && !warned) {
-                    std::cerr << "Relief mesh: " << error.what() << '\n';
-                    warned = true;
-                }
+            } catch (const std::exception& failure) {
+                error = failure.what();
             }
             lock.lock();
-            if (shutdown.stop_requested()) return;
-            if (!active(*tile) || !tile->visible || token.stop_requested()) continue;
-            tile->prepared.clear();
-            std::ranges::transform(rasters, std::back_inserter(tile->prepared), &ReliefRaster::path);
-            tile->mesh = std::move(mesh);
-            publish();
-            changed_.notify_all();
+            if (!cancelled_ && !token.stop_requested() && active(tile) && tile.visible) {
+                if (!error.empty() && !warnedMesh_) {
+                    std::cerr << "Relief mesh: " << error << '\n';
+                    warnedMesh_ = true;
+                }
+                // Show the first complete mesh while any newer inputs wait.
+                // Keep an existing mesh until a replacement uses those inputs.
+                const bool latest = std::ranges::equal(rasters, inputs(tile), {},
+                                                      &ReliefRaster::path, &ReliefRaster::path);
+                if (latest || (mesh && !tile.mesh)) {
+                    tile.prepared.clear();
+                    std::ranges::transform(rasters, std::back_inserter(tile.prepared), &ReliefRaster::path);
+                    tile.mesh = std::move(mesh);
+                    publish();
+                }
+            }
         }
+        preparingTiles_.erase(tile.id);
+        preparationFinished();
     }
 
+    PreparationPool& preparation_;
     fs::path cache_;
     bool offline_;
+    bool viewportOnly_;
     unsigned prefetchNm_;
     std::function<void()> wake_;
     std::mutex mutex_;
     std::condition_variable_any changed_;
     bool encBusy_{true};
     bool cancelled_{};
+    bool warnedMesh_{};
+    std::size_t preparing_{};
     std::vector<ReliefTile> ids_, visible_;
     std::map<ReliefTile, std::shared_ptr<Tile>> tiles_;
     std::vector<std::shared_ptr<Tile>> ordered_;
     std::vector<std::shared_ptr<EncPart>> enc_;
+    std::set<ReliefTile> preparingTiles_;
+    std::set<std::string> preparingCells_;
     std::optional<ReliefUpdate> update_;
     std::array<std::jthread, sources.size()> downloaders_;
-    std::jthread preparer_;
 };
 
-ReliefLoader::ReliefLoader(fs::path cacheDirectory, bool offline, bool viewportOnly, unsigned prefetchNm,
+ReliefLoader::ReliefLoader(PreparationPool& preparation, fs::path cacheDirectory,
+                           bool offline, bool viewportOnly, unsigned prefetchNm,
                            std::function<void()> wake)
-    : impl_(std::make_unique<Impl>(std::move(cacheDirectory), offline, viewportOnly, prefetchNm, std::move(wake))) {}
+    : impl_(std::make_unique<Impl>(preparation, std::move(cacheDirectory), offline, viewportOnly, prefetchNm,
+                                  std::move(wake))) {}
 
 ReliefLoader::~ReliefLoader() = default;
 

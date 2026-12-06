@@ -23,6 +23,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <syncstream>
 #include <tuple>
 
 namespace chart {
@@ -407,7 +408,7 @@ std::string_view CatalogueCompiler::atlasDigest() const {
 }
 
 Chart CatalogueCompiler::compile(const std::filesystem::path& base, const PortrayalSettings& settings,
-                                 std::stop_token stop, const NativePortrayalOptions& portrayal) {
+                                 std::stop_token stop, const NativePortrayalOptions& portrayal) const {
     checkStop(stop);
     auto patterns = read_chart1_patterns(impl_->engine.catalogue, settings);
     patterns.palette = impl_->engine.colors;
@@ -481,7 +482,7 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
     if (result.tiles.empty()) {
         throw std::runtime_error("The S-57 cell has no drawable catalogue features");
     }
-    std::clog << result.name << ": S-101 mapped " << stats.mapped_points << " points and "
+    std::osyncstream(std::clog) << result.name << ": S-101 mapped " << stats.mapped_points << " points and "
               << stats.sounding_labels << " soundings (" << stats.unsupported_points << " unsupported points, "
               << stats.rule_errors << " rule errors, " << stats.missing_symbols << " missing symbols)\n";
     return result;
