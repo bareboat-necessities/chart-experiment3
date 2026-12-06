@@ -11,6 +11,8 @@
 
 namespace chart {
 
+class PreparationPool;
+
 struct LoadUpdate {
     std::vector<Chart> charts;
     std::vector<std::string> retiredCells;
@@ -23,7 +25,7 @@ struct LoadUpdate {
 // SDL_PushEvent, and joins before the window and SDL are torn down.
 class BackgroundLoader {
 public:
-    BackgroundLoader(ChartSources sources, bool followViewport, bool pinStartupCells);
+    BackgroundLoader(PreparationPool& preparation, ChartSources sources, bool followViewport, bool pinStartupCells);
     ~BackgroundLoader() = default;
     void cancel() { worker_.request_stop(); }
 
@@ -39,7 +41,7 @@ private:
     };
 
     void wake();
-    void load(ChartSources sources, std::stop_token stop);
+    void load(PreparationPool& preparation, ChartSources sources, std::stop_token stop);
 
     const std::uint32_t wakeEvent_;
     const bool followViewport_;

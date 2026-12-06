@@ -1,4 +1,5 @@
 #include "enc_relief.hpp"
+#include "gdal_registration.hpp"
 #include "noaa.hpp"
 #include "terrain.hpp"
 
@@ -58,7 +59,7 @@ std::string archiveDigest(std::span<const unsigned char> archive) {
 }
 
 std::optional<double> encProjection(const fs::path& path, OGRSpatialReference& target, std::stop_token stop) {
-    GDALAllRegister();
+    registerGdalDrivers();
     const char* drivers[] = {"S57", nullptr};
     const char* options[] = {"UPDATES=APPLY", nullptr};
     Dataset cell(static_cast<GDALDataset*>(GDALOpenEx(path.c_str(), GDAL_OF_VECTOR, drivers, options, nullptr)),
@@ -193,7 +194,7 @@ std::optional<ReliefRaster> prepareEncRelief(const fs::path& cacheDirectory, std
     const auto cache = cacheDirectory / "relief-enc-v1";
     const auto target = cache / (id + '-' + archiveDigest(archive) + ".tif");
     if (fs::is_regular_file(target)) {
-        GDALAllRegister();
+        registerGdalDrivers();
         const char* drivers[] = {"GTiff", nullptr};
         const Dataset cached(static_cast<GDALDataset*>(GDALOpenEx(target.c_str(), GDAL_OF_RASTER,
                                                                   drivers, nullptr, nullptr)), &GDALClose);

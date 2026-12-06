@@ -135,9 +135,10 @@ For a Raspberry Pi, start with the cells that cover your area. State and distric
 | --- | --- |
 | `--msaa 1\|2\|4` | Limit Vulkan multisampling. Defaults to 4 where supported. Setting 1 uses less attachment memory and keeps atlas glyph filtering active. |
 | `--gpu-cache-mib MIB` | Target size of the Vulkan geometry cache. Defaults to 128 MiB. Geometry needed by the current view or in-flight frames can exceed the target. |
-| `--download-jobs COUNT` | Concurrent downloads for missing NOAA cells, from 1 to 8. Defaults to 4. Cells are still prepared in priority order. |
+| `--download-jobs COUNT` | Concurrent downloads for missing NOAA cells, from 1 to 8. Defaults to 4. The download queue gives priority to the visible area. |
+| `--prepare-jobs COUNT` | Lower the shared CPU worker limit for ENC and relief preparation. By default it uses every logical CPU available to the process except one, with a minimum of one worker. |
 | `--prefetch-nm RADIUS` | Radius for nearby ENC and relief downloads. Defaults to 200 NM. Set 0 to fetch only the visible area. |
-| `--profile` | Print average Vulkan frame times and draw counts, peak geometry, staging and multisample allocations, and the device wait time at shutdown. Reports GPU render time when the queue supports timestamps. |
+| `--profile` | Report the preparation worker count, average Vulkan frame times and draw counts, peak geometry, staging and multisample allocations, and the device wait time at shutdown. Reports GPU render time when the queue supports timestamps. |
 
 For example, to benchmark a cached area at a fixed window size:
 

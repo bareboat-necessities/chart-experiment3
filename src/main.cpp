@@ -6,6 +6,7 @@
 #include "noaa_raster.hpp"
 #include "noaa_view_loader.hpp"
 #include "png_snapshot.hpp"
+#include "preparation_pool.hpp"
 #include "relief_loader.hpp"
 #include "renderer.hpp"
 
@@ -47,6 +48,7 @@ struct Options {
     int width{1280};
     int height{800};
     int frames{};
+    std::optional<unsigned> preparationJobs;
     bool prepareOnly{};
     bool help{};
     bool explicitSize{};
@@ -90,10 +92,11 @@ constexpr std::string_view usage =
     "  --label-scale PERCENT    Limit text visibility to closer zooms (0–100, default 100)\n"
     "  --soundings on|off       Show depth soundings (default on)\n"
     "\nPerformance options\n"
-    "  --profile                 Report Vulkan timing and allocation statistics on exit\n"
+    "  --profile                 Report preparation workers and Vulkan timings and allocations\n"
     "  --msaa 1|2|4              Maximum antialiasing sample count (default 4)\n"
     "  --gpu-cache-mib MIB       GPU geometry cache target (default 128)\n"
     "  --download-jobs COUNT     Concurrent NOAA downloads (1–8, default 4)\n"
+    "  --prepare-jobs COUNT      Limit CPU workers shared by ENC and relief preparation\n"
     "  --prefetch-nm RADIUS      Nearby ENC and relief download radius (0–500, default 200)\n";
 
 int integer(std::string_view input, std::string_view option, int minimum, int maximum) {
@@ -261,6 +264,8 @@ Options parse(int argc, char** argv) {
             options.rendering.profile = true;
         } else if (argument == "--download-jobs") {
             options.sources.downloadJobs = integer(next(), argument, 1, 8);
+        } else if (argument == "--prepare-jobs") {
+            options.preparationJobs = integer(next(), argument, 1, std::numeric_limits<int>::max());
         } else if (argument == "--prefetch-nm") {
             options.sources.prefetchNm = integer(next(), argument, 0, 500);
         } else if (argument == "--refresh") {
@@ -686,7 +691,7 @@ RasterViewport rasterViewport(chart::View view, Point logical, int drawableWidth
             static_cast<std::uint32_t>(std::max(1.0, std::floor(imageHeight * scale)))};
 }
 
-void show(const Options& options) {
+void show(const Options& options, chart::PreparationPool& preparation) {
     const Sdl sdl;
     int width = options.width;
     int height = options.height;
@@ -739,14 +744,15 @@ void show(const Options& options) {
     if (followViewport && startupSources.area) {
         startupSources.areaUsageBand = chart::noaaViewport(interaction.view(), windowSize(window.get())).maxUsageBand;
     }
-    chart::BackgroundLoader loader(std::move(startupSources), followViewport, !saved);
+    chart::BackgroundLoader loader(preparation, std::move(startupSources), followViewport, !saved);
     std::optional<chart::ReliefLoader> relief;
     const auto startReliefLoader = [&] {
         const auto type = SDL_RegisterEvents(1);
         if (type == static_cast<Uint32>(-1)) {
             throw std::runtime_error("Could not register elevation data events");
         }
-        relief.emplace(options.sources.cacheDirectory, options.sources.offline, batchMode, options.sources.prefetchNm,
+        relief.emplace(preparation, options.sources.cacheDirectory, options.sources.offline, batchMode,
+                       options.sources.prefetchNm,
                        [type] {
                            SDL_Event event{};
                            event.type = type;
@@ -1049,7 +1055,7 @@ void show(const Options& options) {
     }
 }
 
-void prepare(const Options& options) {
+void prepare(const Options& options, chart::PreparationPool& preparation) {
     ChartStats stats;
     std::vector<chart::Bounds> bounds;
     std::vector<chart::EncReliefCell> encRelief;
@@ -1060,7 +1066,7 @@ void prepare(const Options& options) {
         stats.add(entry);
         bounds.push_back(entry.bounds);
         if (steep && entry.usageBand >= 5) encRelief.push_back({entry.name, entry.bounds});
-    });
+    }, {}, {}, &preparation);
     if (stats.cells == 0) {
         throw std::runtime_error("No ENC charts were loaded");
     }
@@ -1074,7 +1080,7 @@ void prepare(const Options& options) {
                        options.rotation.value_or(0), options.tilt.value_or(0));
         const auto view = navigation.view();
         if (steep) {
-            chart::ReliefLoader relief(options.sources.cacheDirectory, options.sources.offline, true, 0);
+            chart::ReliefLoader relief(preparation, options.sources.cacheDirectory, options.sources.offline, true, 0);
             relief.requestViewport(view, size, false, true, encRelief);
             relief.wait();
             if (auto update = relief.take(); update && !update->meshes.empty()) {
@@ -1102,10 +1108,12 @@ int main(int argc, char** argv) {
             std::cout << usage;
             return 0;
         }
+        chart::PreparationPool preparation(options.preparationJobs.value_or(chart::preparationWorkerCount()));
+        if (options.rendering.profile) std::clog << "Preparation workers: " << preparation.size() << '\n';
         if (options.prepareOnly) {
-            prepare(options);
+            prepare(options, preparation);
         } else {
-            show(options);
+            show(options, preparation);
         }
     } catch (const std::exception& error) {
         std::cerr << "chartplotter: " << error.what() << '\n';

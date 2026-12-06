@@ -22,33 +22,15 @@ std::uint32_t registerWakeEvent() {
     return type;
 }
 
-void warmNearby(ChartLoader& loader, const ChartSources& sources, const std::vector<std::string>& cells,
-                std::unordered_set<std::string>& warmed, std::stop_token stop) {
-    if (cells.empty() || stop.stop_requested()) return;
-
-    NoaaDownloads downloads(sources, cells, stop);
-    bool reportedFailure = false;
-    for (std::size_t i = 0; i < cells.size(); ++i) {
-        try {
-            if (!downloads.wait(i)) break;
-            if (loader.warmNoaa(sources, cells[i], stop)) warmed.insert(cells[i]);
-        } catch (const std::exception& failure) {
-            if (!stop.stop_requested() && !reportedFailure) {
-                std::osyncstream(std::cerr) << "ENC preparation: " << failure.what() << '\n';
-                reportedFailure = true;
-            }
-        }
-    }
-}
-
 } // namespace
 
-BackgroundLoader::BackgroundLoader(ChartSources sources, bool followViewport, bool pinStartupCells)
+BackgroundLoader::BackgroundLoader(PreparationPool& preparation, ChartSources sources, bool followViewport,
+                                   bool pinStartupCells)
     : wakeEvent_(registerWakeEvent()),
       followViewport_(followViewport),
       pinStartupCells_(pinStartupCells),
-      worker_([this, sources = std::move(sources)](std::stop_token stop) mutable {
-          load(std::move(sources), stop);
+      worker_([this, &preparation, sources = std::move(sources)](std::stop_token stop) mutable {
+          load(preparation, std::move(sources), stop);
       }) {}
 
 void BackgroundLoader::requestViewport(NoaaViewport viewport) {
@@ -79,7 +61,7 @@ std::optional<LoadUpdate> BackgroundLoader::take() {
     return std::exchange(updates_, std::nullopt);
 }
 
-void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
+void BackgroundLoader::load(PreparationPool& preparation, ChartSources sources, std::stop_token stop) {
     auto publish = [&]<class Update>(Update update) {
         bool notify{};
         {
@@ -95,7 +77,7 @@ void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
         }
     };
 
-    ChartLoader loader;
+    ChartLoader loader(preparation);
     std::unordered_set<std::string> loaded;
     std::unordered_set<std::string> startupCells;
     if (pinStartupCells_) {
@@ -206,7 +188,7 @@ void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
             finish(std::move(error), retired);
             std::erase_if(nearby, [&](const auto& cell) { return loaded.contains(cell) || warmed.contains(cell); });
             try {
-                warmNearby(loader, sources, nearby, warmed, token);
+                loader.warmNoaa(sources, nearby, [&](const std::string& cell) { warmed.insert(cell); }, token);
             } catch (const std::exception& failure) {
                 if (!token.stop_requested()) std::osyncstream(std::cerr) << "ENC prefetch: " << failure.what() << '\n';
             }

@@ -1,6 +1,7 @@
 #include "relief_mesh.hpp"
 
 #include "elevation_raster.hpp"
+#include "gdal_registration.hpp"
 
 #include <array>
 #include <charconv>
@@ -77,7 +78,7 @@ public:
     fs::path toGeoTiff(const fs::path& source, double targetLongitude, std::stop_token stop) {
         // Experiment 1 samples GeoTIFF or HGT. ERDDAP serves signed NOAA
         // elevation samples in NetCDF, so copy the numeric band and georeference.
-        GDALAllRegister();
+        registerGdalDrivers();
         constexpr std::array<const char*, 2> drivers{"netCDF", nullptr};
         Dataset input(static_cast<GDALDataset*>(GDALOpenEx(source.c_str(), GDAL_OF_RASTER,
                       drivers.data(), nullptr, nullptr)), &GDALClose);
@@ -150,12 +151,18 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
     const auto count = static_cast<std::size_t>(width) * width;
     ElevationGrid grid{width, step, std::vector<float>(count, missing)};
     std::vector<float> land(count, missing);
+    std::size_t missingSurface = count;
+    std::size_t missingLand = count;
     OGRSpatialReference webMercator;
     if (webMercator.importFromEPSG(3857) != OGRERR_NONE) {
         throw std::runtime_error("Cannot initialize Web Mercator relief projection");
     }
     for (const auto& source : rasters) {
         if (stop.stop_requested()) return {};
+        auto& remaining = source.landOnly ? missingLand : missingSurface;
+        // Detailed ENC or DEM coverage may already fill the whole tile.
+        // Lower-priority sources only supply holes in their own layer.
+        if (remaining == 0) continue;
         NetCdfCopy netCdf;
         const auto path = source.path.extension() == ".nc" ?
             netCdf.toGeoTiff(source.path, tile.center().x / metersPerDegree, stop) : source.path;
@@ -168,6 +175,7 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
             const float value = elevations[i];
             if (!std::isfinite(target[i]) && std::abs(value) <= maxElevation && (!source.landOnly || value >= 0)) {
                 target[i] = value;
+                --remaining;
             }
         }
     }

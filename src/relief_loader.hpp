@@ -12,6 +12,8 @@
 
 namespace chart {
 
+class PreparationPool;
+
 // A square in the standard Web Mercator grid. X wraps, Y increases southward.
 struct ReliefTile {
     int zoom{};
@@ -41,7 +43,8 @@ struct EncReliefCell {
 
 class ReliefLoader {
 public:
-    ReliefLoader(std::filesystem::path cacheDirectory, bool offline, bool viewportOnly,
+    ReliefLoader(PreparationPool& preparation, std::filesystem::path cacheDirectory,
+                 bool offline, bool viewportOnly,
                  unsigned prefetchNm, std::function<void()> wake = {});
     ~ReliefLoader();
 

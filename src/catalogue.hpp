@@ -22,7 +22,7 @@ public:
     ~CatalogueCompiler();
 
     Chart compile(const std::filesystem::path& base, const PortrayalSettings& settings,
-                  std::stop_token stop, const NativePortrayalOptions& portrayal);
+                  std::stop_token stop, const NativePortrayalOptions& portrayal) const;
     [[nodiscard]] std::shared_ptr<const SymbolAtlas> atlas() const;
     [[nodiscard]] std::string_view atlasDigest() const;
 

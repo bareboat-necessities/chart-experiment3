@@ -1,4 +1,5 @@
 #include "navigation.hpp"
+#include "preparation_pool.hpp"
 #include "relief_loader.hpp"
 
 #include <gdal_priv.h>
@@ -6,15 +7,18 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -170,6 +174,53 @@ void testTileSelection() {
     }
 }
 
+chart::ReliefUpdate prepareTilePair(const std::filesystem::path& cache, unsigned workers, bool reenter) {
+    chart::PreparationPool pool(workers);
+    std::binary_semaphore available{0};
+    chart::ReliefLoader loader(pool, cache, true, true, 0, [&] { available.release(); });
+    const auto west = chart::reliefTileBounds({fixtureZoom, 309, 378});
+    const chart::View view{{west.east, west.center().y}, tileSize / 512, 0, 80};
+    const chart::Point viewport{40, 20};
+    loader.requestViewport(view, viewport, false, true);
+    if (reenter) {
+        auto distant = view;
+        distant.center.x += tileSize * 3;
+        loader.requestViewport(distant, viewport, true, true);
+        loader.requestViewport(view, viewport, false, true);
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (available.try_acquire_until(deadline)) {
+        if (auto update = loader.take(); update && update->ready) {
+            loader.cancel();
+            loader.wait();
+            return std::move(*update);
+        }
+    }
+    throw std::runtime_error("Relief preparation did not finish after returning to the viewport");
+}
+
+void testParallelPreparation(const std::filesystem::path& cache) {
+    const auto serial = prepareTilePair(cache, 1, false);
+    const auto parallel = prepareTilePair(cache, 4, true);
+    const std::vector<chart::ReliefTile> expected{{fixtureZoom, 309, 378}, {fixtureZoom, 310, 378}};
+    if (serial.visible != expected || parallel.visible != expected ||
+        serial.meshes.size() != expected.size() || parallel.meshes.size() != expected.size()) {
+        throw std::runtime_error("Relief preparation did not return the visible tiles after panning");
+    }
+    const auto coordinates = [](const chart::ReliefVertex& point) {
+        return std::tuple{point.x, point.y, point.elevation, point.nx, point.ny, point.nz};
+    };
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto& [serialTile, serialMesh] = serial.meshes[i];
+        const auto& [parallelTile, parallelMesh] = parallel.meshes[i];
+        if (serialTile != parallelTile || serialMesh->indices != parallelMesh->indices ||
+            !std::ranges::equal(serialMesh->vertices, parallelMesh->vertices, {}, coordinates, coordinates)) {
+            throw std::runtime_error("Parallel relief preparation changed the viewport mesh");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -190,6 +241,7 @@ int main(int argc, char** argv) {
         cache = temporary;
         testMesh(cache);
         testTileSelection();
+        testParallelPreparation(cache);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         result = 1;

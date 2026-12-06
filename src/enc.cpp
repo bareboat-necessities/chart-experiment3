@@ -1,5 +1,6 @@
 #include "enc.hpp"
 #include "enc_text.hpp"
+#include "gdal_registration.hpp"
 
 #include <cairo.h>
 #include <gdal_priv.h>
@@ -1866,8 +1867,7 @@ private:
 
 Chart compileEnc(const std::filesystem::path& baseCell, std::stop_token stop) {
     checkStop(stop);
-    static const bool registered = [] { GDALAllRegister(); return true; }();
-    (void)registered;
+    registerGdalDrivers();
     const char* const drivers[] = {"S57", nullptr};
     const char* const options[] = {
         "UPDATES=APPLY", "SPLIT_MULTIPOINT=ON", "ADD_SOUNDG_DEPTH=ON", "RECODE_BY_DSSI=ON", nullptr,
