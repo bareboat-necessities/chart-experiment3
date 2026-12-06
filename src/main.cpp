@@ -40,6 +40,8 @@ struct Options {
     chart::RendererOptions rendering;
     std::optional<Portrayal> portrayal;
     std::optional<chart::NoaaArea> view;
+    std::optional<double> rotation;
+    std::optional<double> tilt;
     std::filesystem::path snapshot;
     int width{1280};
     int height{800};
@@ -53,7 +55,8 @@ constexpr std::string_view usage =
     "NOAA ENC Chartplotter\n"
     "Usage: chartplotter [--area WEST,SOUTH,EAST,NORTH] [--cell CELL]...\n"
     "                    [--cache-dir DIR] [--refresh | --offline] [--portrayal noaa|native]\n"
-    "                    [--view WEST,SOUTH,EAST,NORTH] [--catalogue FILE]\n"
+    "                    [--view WEST,SOUTH,EAST,NORTH] [--rotation DEGREES] [--tilt DEGREES]\n"
+    "                    [--catalogue FILE]\n"
     "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N] [--snapshot FILE.png]\n"
     "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
     "\n"
@@ -71,6 +74,9 @@ constexpr std::string_view usage =
     "--prepare-only builds the cache without opening a window.\n"
     "--snapshot writes a PNG of the rendered Vulkan frame after chart preparation and exits.\n"
     "Drag to pan, scroll or pinch to zoom, Home to fit, F11 for fullscreen and Esc to exit.\n"
+    "Q/E rotate, W/S tilt, and R returns to a level north-up view.\n"
+    "Right-drag or drag three fingers horizontally to rotate and vertically to tilt.\n"
+    "--rotation sets clockwise rotation. --tilt sets the angle from overhead (0 to 60 degrees).\n"
     "\nNative portrayal options\n"
     "  --palette day|dusk|night\n"
     "  --safety-depth M --safety-contour M --shallow-contour M --deep-contour M\n"
@@ -106,6 +112,15 @@ double depth(std::string_view input, std::string_view option) {
         throw std::invalid_argument(std::string(option) + " requires a depth between 0 and 100000000 metres");
     }
     return result == 0.0 ? 0.0 : result;
+}
+
+double angle(std::string_view input, std::string_view option) {
+    double result{};
+    const auto parsed = std::from_chars(input.data(), input.data() + input.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != input.data() + input.size() || !std::isfinite(result)) {
+        throw std::invalid_argument(std::string(option) + " requires a finite angle in degrees");
+    }
+    return result;
 }
 
 bool selection(std::string_view input, std::string_view option, std::string_view enabled = "on",
@@ -185,6 +200,14 @@ Options parse(int argc, char** argv) {
             } catch (const std::invalid_argument&) {
                 throw std::invalid_argument("--view requires valid WEST,SOUTH,EAST,NORTH bounds in degrees");
             }
+        } else if (argument == "--rotation") {
+            options.rotation = std::remainder(angle(next(), argument), 360.0);
+        } else if (argument == "--tilt") {
+            const auto tilt = angle(next(), argument);
+            if (tilt < 0 || tilt > chart::maximumViewTilt) {
+                throw std::invalid_argument("--tilt requires an angle from 0 to 60 degrees");
+            }
+            options.tilt = tilt;
         } else if (argument == "--portrayal") {
             const auto value = next();
             if (value == "noaa") {
@@ -355,8 +378,9 @@ double distance(Point a, Point b) {
 class Interaction {
 public:
     Interaction(SDL_Window* window, chart::Bounds home, bool exactView, bool fixedSnapshot,
-                std::optional<chart::View> savedHome)
-        : window_(window), home_(home), savedHome_(savedHome), exactView_(exactView), fixedSnapshot_(fixedSnapshot) {
+                std::optional<chart::View> savedHome, double initialRotation, double initialTilt)
+        : window_(window), home_(home), savedHome_(savedHome), initialRotation_(initialRotation),
+          initialTilt_(initialTilt), exactView_(exactView), fixedSnapshot_(fixedSnapshot) {
         fitHome(windowSize(window_));
     }
 
@@ -379,19 +403,25 @@ public:
         if (event.type == SDL_KEYDOWN) {
             return key(event.key.keysym.sym, event.key.repeat != 0);
         }
-        if (event.type == SDL_MOUSEBUTTONDOWN && event.button.which != SDL_TOUCH_MOUSEID &&
-            event.button.button == SDL_BUTTON_LEFT && fingers_.empty()) {
-            dragging_ = true;
+        if (event.type == SDL_MOUSEBUTTONDOWN && event.button.which != SDL_TOUCH_MOUSEID && !dragButton_ &&
+            (event.button.button == SDL_BUTTON_LEFT || event.button.button == SDL_BUTTON_RIGHT) &&
+            fingers_.empty()) {
+            dragButton_ = event.button.button;
             return Action::none;
         }
         if (event.type == SDL_MOUSEBUTTONUP && event.button.which != SDL_TOUCH_MOUSEID &&
-            event.button.button == SDL_BUTTON_LEFT) {
-            dragging_ = false;
+            event.button.button == dragButton_) {
+            dragButton_ = 0;
             return Action::none;
         }
         if (event.type == SDL_MOUSEMOTION && event.motion.which != SDL_TOUCH_MOUSEID &&
-            dragging_ && (event.motion.state & SDL_BUTTON_LMASK)) {
-            navigation_.pan({static_cast<double>(event.motion.xrel), static_cast<double>(event.motion.yrel)});
+            dragButton_ && (event.motion.state & SDL_BUTTON(dragButton_))) {
+            const Point motion{static_cast<double>(event.motion.xrel), static_cast<double>(event.motion.yrel)};
+            if (dragButton_ == SDL_BUTTON_RIGHT) {
+                orientDrag(motion);
+            } else {
+                navigation_.pan(motion);
+            }
             return Action::navigate;
         }
         if (event.type == SDL_MOUSEWHEEL && event.wheel.which != SDL_TOUCH_MOUSEID && fingers_.empty()) {
@@ -422,11 +452,15 @@ private:
     void fitHome(Point viewport) {
         if (savedHome_) {
             navigation_.restore(*savedHome_, viewport);
-        } else if (exactView_) {
-            navigation_.fit(home_, viewport, 1.0);
         } else {
-            navigation_.fit(home_, viewport);
+            navigation_.fit(home_, viewport, exactView_ ? 1.0 : 0.88, initialRotation_, initialTilt_);
         }
+    }
+
+    void orientDrag(Point motion) {
+        const auto viewport = navigation_.viewport();
+        navigation_.orient(180.0 * motion.x / viewport.x, -90.0 * motion.y / viewport.y,
+                           {viewport.x * 0.5, viewport.y * 0.5});
     }
 
     Action windowEvent(Uint8 event) {
@@ -434,7 +468,7 @@ private:
         case SDL_WINDOWEVENT_CLOSE:
             return Action::quit;
         case SDL_WINDOWEVENT_FOCUS_LOST:
-            dragging_ = false;
+            dragButton_ = 0;
             fingers_.clear();
             return Action::none;
         case SDL_WINDOWEVENT_SIZE_CHANGED:
@@ -497,6 +531,23 @@ private:
         case SDLK_DOWN:
             navigation_.pan({0.0, -step});
             break;
+        case SDLK_q:
+            navigation_.orient(-15, 0, center);
+            break;
+        case SDLK_e:
+            navigation_.orient(15, 0, center);
+            break;
+        case SDLK_w:
+            navigation_.orient(0, 5, center);
+            break;
+        case SDLK_s:
+            navigation_.orient(0, -5, center);
+            break;
+        case SDLK_r: {
+            const auto view = navigation_.view();
+            navigation_.orient(-view.rotation, -view.tilt, center);
+            break;
+        }
         default:
             return Action::none;
         }
@@ -504,7 +555,8 @@ private:
     }
 
     Action touch(const SDL_TouchFingerEvent& event) {
-        if (event.touchId == SDL_MOUSE_TOUCHID || !std::isfinite(event.x) || !std::isfinite(event.y)) {
+        if (event.touchId == SDL_MOUSE_TOUCHID || !std::isfinite(event.x) || !std::isfinite(event.y) ||
+            (!fingers_.empty() && fingers_.front().device != event.touchId)) {
             return Action::none;
         }
         const auto current = std::ranges::find_if(fingers_, [&](const Finger& finger) {
@@ -516,7 +568,7 @@ private:
             return Point{normalized.x * viewport.x, normalized.y * viewport.y};
         };
         if (event.type == SDL_FINGERDOWN) {
-            dragging_ = false;
+            dragButton_ = 0;
             if (current == fingers_.end()) {
                 fingers_.push_back({event.touchId, event.fingerId, position});
             }
@@ -536,10 +588,16 @@ private:
             return Action::navigate;
         }
 
-        if (current >= fingers_.begin() + 2) {
+        if (fingers_.size() >= 3) {
+            const auto previous = current->position;
             current->position = position;
-            return Action::none;
+            if (current >= fingers_.begin() + 3) return Action::none;
+            // SDL reports one finger per event. This is the change in the
+            // centroid of the first three fingers, even during staggered motion.
+            orientDrag(pixels({(position.x - previous.x) / 3.0, (position.y - previous.y) / 3.0}));
+            return Action::navigate;
         }
+
         const auto first = pixels(fingers_[0].position);
         const auto second = pixels(fingers_[1].position);
         current->position = position;
@@ -556,10 +614,11 @@ private:
     SDL_Window* window_;
     chart::Bounds home_;
     std::optional<chart::View> savedHome_;
+    double initialRotation_, initialTilt_;
     Navigation navigation_;
     bool exactView_{};
     bool fixedSnapshot_{};
-    bool dragging_{};
+    Uint8 dragButton_{};
     std::vector<Finger> fingers_;
 };
 
@@ -609,21 +668,20 @@ struct RasterViewport {
     std::uint32_t height;
 };
 
-chart::Bounds viewportBounds(chart::View view, Point logical) {
-    const double halfWidth = logical.x * view.metersPerPixel * 0.5;
-    const double halfHeight = logical.y * view.metersPerPixel * 0.5;
-    return {view.center.x - halfWidth, view.center.y - halfHeight,
-            view.center.x + halfWidth, view.center.y + halfHeight};
-}
-
 RasterViewport rasterViewport(chart::View view, Point logical, int drawableWidth, int drawableHeight) {
+    const auto bounds = chart::viewportBounds(view, logical);
+    double imageWidth = drawableWidth;
+    double imageHeight = drawableHeight;
+    if (view.rotation != 0 || view.tilt != 0) {
+        imageWidth *= (bounds.east - bounds.west) / (logical.x * view.metersPerPixel);
+        imageHeight *= (bounds.north - bounds.south) / (logical.y * view.metersPerPixel);
+    }
     const double scale = std::min({
-        1.0, static_cast<double>(chart::maxNoaaRasterEdge) / std::max(drawableWidth, drawableHeight),
-        std::sqrt(static_cast<double>(chart::maxNoaaRasterPixels) / (1.0 * drawableWidth * drawableHeight))
+        1.0, static_cast<double>(chart::maxNoaaRasterEdge) / std::max(imageWidth, imageHeight),
+        std::sqrt(static_cast<double>(chart::maxNoaaRasterPixels) / (imageWidth * imageHeight))
     });
-    return {viewportBounds(view, logical),
-            static_cast<std::uint32_t>(std::max(1.0, std::floor(drawableWidth * scale))),
-            static_cast<std::uint32_t>(std::max(1.0, std::floor(drawableHeight * scale)))};
+    return {bounds, static_cast<std::uint32_t>(std::max(1.0, std::floor(imageWidth * scale))),
+            static_cast<std::uint32_t>(std::max(1.0, std::floor(imageHeight * scale)))};
 }
 
 void show(const Options& options) {
@@ -658,9 +716,14 @@ void show(const Options& options) {
         if (options.sources.offline && !cachedCatalog && startupSources.noaaCells.empty()) saved.reset();
     }
     const auto& requestedView = options.view ? options.view : options.sources.area;
+    auto savedHome = saved ? std::optional{saved->view} : std::nullopt;
+    if (savedHome) {
+        savedHome->rotation = options.rotation.value_or(savedHome->rotation);
+        savedHome->tilt = options.tilt.value_or(savedHome->tilt);
+    }
     Interaction interaction(window.get(), initialBounds(requestedView), options.view.has_value(),
-                            options.view.has_value() && !options.snapshot.empty(),
-                            saved ? std::optional{saved->view} : std::nullopt);
+                            options.view.has_value() && !options.snapshot.empty(), savedHome,
+                            options.rotation.value_or(0), options.tilt.value_or(0));
     std::list<chart::Chart> charts;
     std::vector<chart::Bounds> bounds;
     chart::Renderer renderer(window.get(), options.rendering);
@@ -704,7 +767,7 @@ void show(const Options& options) {
     const auto rememberView = [&] {
         if (!nativeSession || charts.empty()) return;
         const auto view = interaction.view();
-        const auto viewport = viewportBounds(view, windowSize(window.get()));
+        const auto viewport = chart::viewportBounds(view, windowSize(window.get()));
         chart::NoaaSession session{view, {}};
         for (const auto& entry : charts) {
             const auto& bounds = entry.bounds;
@@ -717,7 +780,8 @@ void show(const Options& options) {
         if (session.cells.empty()) return;
         std::ranges::sort(session.cells);
         if (lastSaved && view.center.x == lastSaved->view.center.x && view.center.y == lastSaved->view.center.y &&
-            view.metersPerPixel == lastSaved->view.metersPerPixel && session.cells == lastSaved->cells) return;
+            view.metersPerPixel == lastSaved->view.metersPerPixel && view.rotation == lastSaved->view.rotation &&
+            view.tilt == lastSaved->view.tilt && session.cells == lastSaved->cells) return;
         try {
             chart::writeNoaaSession(options.sources.cacheDirectory, session);
             lastSaved = std::move(session);
@@ -858,6 +922,10 @@ void show(const Options& options) {
                                                                     chart::worldWidth);
         std::ostringstream label;
         label << "NOAA ENC Chartplotter | " << std::setprecision(3) << groundMeters << " m/px";
+        if (view.rotation != 0 || view.tilt != 0) {
+            label << std::fixed << std::setprecision(0) << " | Rotation " << view.rotation << "° | Tilt "
+                  << view.tilt << "°";
+        }
         if (rasterPending && !options.sources.offline) {
             label << " | Loading NOAA portrayal";
         } else if (official) {
@@ -939,11 +1007,8 @@ void prepare(const Options& options) {
         const Point size{static_cast<double>(options.width), static_cast<double>(options.height)};
         const auto& requestedView = options.view ? options.view : options.sources.area;
         const auto initial = requestedView ? initialBounds(requestedView) : chart::combinedBounds(bounds);
-        if (options.view) {
-            navigation.fit(initial, size, 1.0);
-        } else {
-            navigation.fit(initial, size);
-        }
+        navigation.fit(initial, size, options.view ? 1.0 : 0.88,
+                       options.rotation.value_or(0), options.tilt.value_or(0));
         const auto [extent, width, height] = rasterViewport(navigation.view(), size, options.width, options.height);
         if (!chart::loadNoaaRaster(extent, width, height, options.sources.cacheDirectory, options.sources.offline,
                                   options.sources.refresh)) {

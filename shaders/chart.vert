@@ -15,12 +15,19 @@ layout(push_constant) uniform Transform {
     vec2 tileCenter;
     vec2 worldToClip;
     vec2 pixelToClip;
+    vec2 cameraRight;
+    vec2 cameraUp;
     float pixelsPerMeter;
+    uint oriented;
 } transform;
 
 vec3 toLinear(vec3 srgb) {
     return mix(pow((srgb + 0.055) / 1.055, vec3(2.4)), srgb / 12.92,
                lessThanEqual(srgb, vec3(0.04045)));
+}
+
+vec2 cameraSpace(vec2 world) {
+    return vec2(dot(world, transform.cameraRight), dot(world, transform.cameraUp));
 }
 
 void main() {
@@ -29,8 +36,16 @@ void main() {
         float worldScale = abs(offsetScale) * transform.pixelsPerMeter;
         scale = offsetScale < 0.0 ? min(worldScale, 1.0) : worldScale;
     }
-    gl_Position = vec4(transform.tileCenter + position * transform.worldToClip +
-                       pixelOffset * scale * transform.pixelToClip, 0.0, 1.0);
+    vec2 projected = position;
+    vec2 offset = pixelOffset * scale;
+    if (transform.oriented != 0u) {
+        projected = cameraSpace(projected);
+        // Solid strokes and world-sized marks follow the chart. Screen-sized
+        // atlas text, soundings and aid symbols stay upright at their anchors.
+        if (uv.x < 0.0 || offsetScale > 0.0) offset = cameraSpace(offset);
+    }
+    gl_Position = vec4(transform.tileCenter + projected * transform.worldToClip +
+                       offset * transform.pixelToClip, 0.0, 1.0);
     color = vec4(srgbTarget ? toLinear(rgba.rgb) : rgba.rgb, rgba.a);
     texturePosition = uv;
     usesAtlas = uv.x >= 0.0 ? 1u : 0u;

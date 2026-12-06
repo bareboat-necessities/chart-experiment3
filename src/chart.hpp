@@ -105,6 +105,8 @@ struct Chart {
 struct View {
     Point center;
     double metersPerPixel{1.0}; // Per logical window pixel.
+    double rotation{}; // Clockwise chart rotation, in degrees.
+    double tilt{}; // Tilt from overhead, in degrees.
 };
 
 } // namespace chart

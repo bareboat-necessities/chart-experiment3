@@ -1,6 +1,6 @@
 # NOAA ENC Chartplotter
 
-Chart Experiment 3 is a C++20 Vulkan chartplotter for NOAA S-57 Electronic Navigational Charts. It downloads selected cells, preprocesses their geometry into a disk cache, and opens a north-up chart you can explore using a touchscreen or mouse. It targets Debian 13 Trixie on PCs and 64-bit Raspberry Pi 4 and 5 desktops.
+Chart Experiment 3 is a C++20 Vulkan chartplotter for NOAA S-57 Electronic Navigational Charts. It downloads selected cells, preprocesses their geometry into a disk cache, and lets you pan, zoom, rotate, and tilt the chart. It targets Debian 13 Trixie on PCs and 64-bit Raspberry Pi 4 and 5 desktops.
 
 ## Install on Debian 13 Trixie
 
@@ -39,9 +39,13 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 | One-finger drag or left mouse drag | Pan |
 | Two-finger pinch | Zoom around the center of the gesture |
 | Mouse wheel | Zoom around the pointer |
+| Right mouse drag or three-finger drag | Move horizontally to rotate and vertically to tilt. Drag up to increase tilt. |
+| `Q` / `E` | Rotate the chart counterclockwise or clockwise by 15°. |
+| `W` / `S` | Increase or decrease tilt by 5°. |
+| `R` | Reset rotation and tilt to level north-up. |
 | Arrow keys | Pan |
 | `+` / `-` | Zoom around the center of the view |
-| `Home` | Return to the initial charts or area |
+| `Home` | Return to the starting view, including its orientation |
 | `F11` | Toggle fullscreen |
 | `Esc` | Exit |
 
@@ -79,13 +83,15 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 
 While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Moving to a new view reprioritizes the queues. Downloaded ZIPs and prepared meshes remain on disk for later visits.
 
-Launch without `--area`, `--cell`, `--view`, or a local input to restore the last native NOAA view and zoom. `--offline` reopens its cached cells and prepared meshes. Supplied chart locations override the saved view. Local-only imports and batch snapshots use the supplied inputs.
+Launch without `--area`, `--cell`, `--view`, or a local input to restore the last native NOAA view, including zoom, rotation, and tilt. `--offline` reopens its cached cells and prepared meshes. Supplied chart locations override the saved view. Local-only imports and batch snapshots use the supplied inputs.
+
+Use `--rotation DEGREES` for the initial clockwise chart angle and `--tilt DEGREES` for the initial tilt from overhead (0–60°). For example, `chartplotter --cell US5BOSCD --rotation 35 --tilt 40` opens an angled Boston Harbor view.
 
 ## Chart portrayal
 
 By default, the chartplotter downloads NOAA ENC cells, prepares their vector geometry locally, and draws it with Vulkan. Local S-57 imports use the same renderer. `--offline` opens downloaded cells and prepared charts from the cache.
 
-Pass `--portrayal noaa` to opt into rendered images from the [NOAA ENC Viewer](https://nauticalcharts.noaa.gov/data/gis-data-and-services.html#enc-display-services). The chartplotter requests these images after pan or zoom settles, overlays them on the vector chart, and caches them by extent and pixel dimensions. With `--offline --portrayal noaa`, a cached image can be reopened at the same window size and zoom.
+Pass `--portrayal noaa` to opt into rendered images from the [NOAA ENC Viewer](https://nauticalcharts.noaa.gov/data/gis-data-and-services.html#enc-display-services). The chartplotter requests these images after the view settles, overlays them on the vector chart, and caches them by extent and pixel dimensions. With `--offline --portrayal noaa`, a cached image can be reopened with the same view and window size.
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 
@@ -138,7 +144,7 @@ Chart sources and prepared data are stored under `$XDG_CACHE_HOME/chartplotter` 
 ./build/chartplotter --cell US1GLBCF --portrayal native --size 1600x1000 --snapshot US1GLBCF.png
 ```
 
-Use `--view WEST,SOUTH,EAST,NORTH` with explicit cells or imports to frame a controlled comparison without the normal fit margin. The snapshot log reports the actual EPSG:3857 framebuffer extent. With mismatched aspect ratios the viewer expands one axis to preserve chart geometry.
+Use `--view WEST,SOUTH,EAST,NORTH` with explicit cells or imports to frame a controlled comparison without the normal fit margin. The snapshot log reports the axis-aligned EPSG:3857 bounds of the visible chart. With mismatched aspect ratios the viewer expands the footprint to fit the requested area.
 
 Use `xvfb-run -a` on a machine without a desktop. The [NOAA US1 overview renders workflow](.github/workflows/noaa-us1-render.yml) reads NOAA’s individual ENC catalog on each run and renders every listed `US1*` ZIP. Its artifact contains a PNG per cell, a contact sheet, and the source catalog metadata. NOAA’s canceled cells are listed as historical and grouped under `withdrawn/`.
 

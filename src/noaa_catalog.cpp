@@ -1,4 +1,5 @@
 #include "noaa_catalog.hpp"
+#include "navigation.hpp"
 
 #include "chart.hpp"
 #include "noaa.hpp"
@@ -531,8 +532,7 @@ std::vector<std::string> noaaCellsForArea(const NoaaArea& area, const fs::path& 
 }
 
 NoaaViewport noaaViewport(View view, Point logicalSize) {
-    const double halfWidth = logicalSize.x * view.metersPerPixel * 0.5;
-    const double halfHeight = logicalSize.y * view.metersPerPixel * 0.5;
+    const auto bounds = viewportBounds(view, logicalSize);
     constexpr double radius = metersPerDegree / radians;
     const auto latitude = [&](double y) {
         return std::atan(std::sinh(std::clamp(y, -worldWidth * 0.5, worldWidth * 0.5) / radius)) / radians;
@@ -540,11 +540,9 @@ NoaaViewport noaaViewport(View view, Point logicalSize) {
     const auto longitude = [](double x) {
         return std::clamp(std::remainder(x, worldWidth) / metersPerDegree, -180.0, 180.0);
     };
-    const bool wholeWorld = halfWidth >= worldWidth * 0.5;
-    const NoaaArea area{wholeWorld ? -180.0 : longitude(view.center.x - halfWidth),
-                        latitude(view.center.y - halfHeight),
-                        wholeWorld ? 180.0 : longitude(view.center.x + halfWidth),
-                        latitude(view.center.y + halfHeight)};
+    const bool wholeWorld = bounds.east - bounds.west >= worldWidth * (1.0 - 1e-12);
+    const NoaaArea area{wholeWorld ? -180.0 : longitude(bounds.west), latitude(bounds.south),
+                        wholeWorld ? 180.0 : longitude(bounds.east), latitude(bounds.north)};
 
     // Promote progressively from overview to berthing as display scale approaches
     // each NOAA usage band, using ground distance and the ENC display pixel size.

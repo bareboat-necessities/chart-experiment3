@@ -1,4 +1,5 @@
 #include "cache.hpp"
+#include "navigation.hpp"
 #include "noaa.hpp"
 
 #include <zlib.h>
@@ -25,7 +26,8 @@ constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'}
 constexpr std::size_t maxCacheBytes = 512ULL * 1024 * 1024;
 constexpr std::size_t maxNameBytes = 1024;
 constexpr std::size_t maxTiles = 250'000;
-constexpr auto sessionMagic = "NOAA-INTERACTIVE-VIEW-1";
+constexpr auto sessionMagic = "NOAA-INTERACTIVE-VIEW-2";
+constexpr auto previousSessionMagic = "NOAA-INTERACTIVE-VIEW-1";
 
 static_assert(std::endian::native == std::endian::little);
 static_assert(std::numeric_limits<double>::is_iec559 && std::numeric_limits<float>::is_iec559);
@@ -199,7 +201,8 @@ bool validVertices(std::span<const Vertex> vertices) {
 
 bool validView(const View& view) {
     return std::isfinite(view.metersPerPixel) && view.metersPerPixel > 0.0 && view.metersPerPixel <= worldWidth &&
-           std::abs(view.center.x) <= worldWidth * 0.5 && std::abs(view.center.y) <= worldWidth * 0.5;
+           std::abs(view.center.x) <= worldWidth * 0.5 && std::abs(view.center.y) <= worldWidth * 0.5 &&
+           std::abs(view.rotation) <= 180.0 && view.tilt >= 0.0 && view.tilt <= maximumViewTilt;
 }
 
 } // namespace
@@ -283,8 +286,15 @@ std::optional<NoaaSession> readNoaaSession(const fs::path& cacheDirectory) {
     auto& view = session.view;
     std::string format;
     std::size_t count{};
-    if (!(input >> format >> view.center.x >> view.center.y >> view.metersPerPixel >> count) ||
-        format != sessionMagic || !validView(view) || count == 0 || count > maxNoaaSessionCells) {
+    if (!(input >> format >> view.center.x >> view.center.y >> view.metersPerPixel)) {
+        return std::nullopt;
+    }
+    if (format == sessionMagic) {
+        if (!(input >> view.rotation >> view.tilt)) return std::nullopt;
+    } else if (format != previousSessionMagic) {
+        return std::nullopt;
+    }
+    if (!(input >> count) || !validView(view) || count == 0 || count > maxNoaaSessionCells) {
         return std::nullopt;
     }
     for (std::size_t i = 0; i < count; ++i) {
@@ -310,7 +320,8 @@ void writeNoaaSession(const fs::path& cacheDirectory, const NoaaSession& session
     output.exceptions(std::ios::badbit | std::ios::failbit);
     const auto& view = session.view;
     output << sessionMagic << '\n' << std::setprecision(std::numeric_limits<double>::max_digits10)
-           << view.center.x << ' ' << view.center.y << ' ' << view.metersPerPixel << ' ' << session.cells.size() << '\n';
+           << view.center.x << ' ' << view.center.y << ' ' << view.metersPerPixel << ' '
+           << view.rotation << ' ' << view.tilt << ' ' << session.cells.size() << '\n';
     for (const auto& cell : session.cells) output << normalizeNoaaCell(cell) << '\n';
     output.close();
     publication.publish();
