@@ -78,7 +78,7 @@ constexpr std::string_view usage =
     "Q/E rotate, W/S tilt, and R returns to a level north-up view.\n"
     "Right-drag or drag three fingers horizontally to rotate and vertically to tilt.\n"
     "--rotation sets clockwise rotation. --tilt sets the angle from overhead (0 to 80 degrees).\n"
-    "Above 60 degrees, Vulkan draws shaded land and sea-floor relief when elevation data is available.\n"
+    "Above 60 degrees, the relief view shows selected place names and nonoverlapping buoys at close zoom.\n"
     "\nNative portrayal options\n"
     "  --palette day|dusk|night\n"
     "  --safety-depth M --safety-contour M --shallow-contour M --deep-contour M\n"

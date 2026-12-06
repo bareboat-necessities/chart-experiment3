@@ -333,6 +333,7 @@ private:
         EncLabel label;
         double cutoff{};
         std::optional<Point> offset;
+        bool geographic{};
     };
 
     struct DepthObstacle {
@@ -416,7 +417,7 @@ private:
                     return;
                 }
             }
-            labels_.push_back({*point, std::move(*label), cutoff, std::nullopt});
+            labels_.push_back({*point, std::move(*label), cutoff, std::nullopt, reliefGeographicClass(name)});
         }
     }
 
@@ -519,6 +520,7 @@ private:
                 }
                 const auto pass = candidate.label.kind == EncLabelKind::feature ? Pass::labels : Pass::signalLabels;
                 auto& tile = tileFor(pass, static_cast<float>(scale), candidate.point);
+                const auto first = static_cast<std::uint32_t>(tile.vertices.size());
                 for (const auto& [x, y, length, alpha] : rasterizeEncLabel(candidate.label.text)) {
                     const double top = y + candidate.offset->y;
                     const double left = x + candidate.offset->x;
@@ -527,6 +529,7 @@ private:
                     quad(tile, candidate.point, candidate.point, {left, top}, {left, top - 1},
                          {right, top}, {right, top - 1}, text);
                 }
+                if (candidate.geographic) tile.markRelief(ReliefKind::geographicLabel, first);
             }
         }
     }
@@ -810,9 +813,11 @@ private:
                 center.y += point.y / 3;
             }
             auto& tile = tileFor(pass, cutoff, center);
+            const auto first = static_cast<std::uint32_t>(tile.vertices.size());
             for (const auto point : corners) {
                 append(tile, point, {}, color);
             }
+            tile.markRelief(ReliefKind::area, first);
         } else if (type == GEOS_MULTIPOLYGON || type == GEOS_GEOMETRYCOLLECTION) {
             for (int index = 0, count = GEOSGetNumGeometries_r(ctx, geometry); index < count; ++index) {
                 if (index % 1024 == 0) {
@@ -1668,6 +1673,7 @@ private:
         const bool hazardous = mark == Mark::rock || mark == Mark::wreck || mark == Mark::obstruction;
         const Pass pass = hazardous ? Pass::hazardSymbols : mark == Mark::light ? Pass::lights : Pass::aids;
         auto& tile = tileFor(pass, limit(feature, hazardous || mark == Mark::light ? 4 : 3), point);
+        const auto first = static_cast<std::uint32_t>(tile.vertices.size());
         switch (mark) {
         case Mark::buoy: drawBuoy(tile, point, feature); break;
         case Mark::beacon: drawBeacon(tile, point, feature); break;
@@ -1721,6 +1727,9 @@ private:
             pixelStroke(tile, point, {-4.5, 0}, {4.5, 0}, 1.3, purple);
             break;
         case Mark::none: break;
+        }
+        if (mark == Mark::buoy || (mark == Mark::mooring && firstCode(feature, "CATMOR") == 7)) {
+            tile.markRelief(ReliefKind::buoy, first);
         }
         if (hazardous) {
             if (const auto depth = hazardDepth(feature)) {

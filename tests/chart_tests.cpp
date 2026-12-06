@@ -240,7 +240,8 @@ void testCache(const fs::path& path) {
     const chart::Bounds bounds{100.0, 200.0, 104.0, 204.0};
     const chart::Chart source{
         "US5CACHE", bounds, 25000, 5,
-        {{{100.0, 200.0}, bounds, 7, 12.0F, {vertices.begin(), vertices.end()}}},
+        {{{100.0, 200.0}, bounds, 7, 12.0F, {vertices.begin(), vertices.end()},
+            {{chart::ReliefKind::area, 0, 3}, {chart::ReliefKind::buoy, 3, 3}}}},
         std::make_shared<const chart::SymbolAtlas>(chart::SymbolAtlas{{0, 0, 0, 255}, 1, 1})
     };
     chart::writeCache(path, source);
@@ -256,6 +257,10 @@ void testCache(const fs::path& path) {
     expect(solid.u == -1 && solid.v == 0 && solid.offsetScale == 0, "Solid vertex defaults changed");
     expect(textured.u == vertices.back().u && textured.v == vertices.back().v &&
         textured.offsetScale == vertices.back().offsetScale, "Cached atlas vertex changed");
+    const auto& ranges = restored.tiles.front().reliefRanges;
+    expect(ranges.size() == 2 && ranges.front().kind == chart::ReliefKind::area &&
+        ranges.back().kind == chart::ReliefKind::buoy && ranges.back().firstVertex == 3 &&
+        ranges.back().vertexCount == 3, "Cached steep relief feature ranges changed");
     expect(!restored.atlas, "The source loader must attach the shared atlas after reading each chart");
 
     auto invalid = source;
@@ -275,6 +280,19 @@ void testCache(const fs::path& path) {
     expect(rejectsWrite(), "Accepted a non-finite reference scale");
     vertex = vertices.front();
     expect(rejectsWrite(), "Accepted mixed solid and atlas vertices in the same triangle");
+    vertex = vertices.back();
+    auto& range = invalid.tiles.front().reliefRanges.back();
+    range.firstVertex = 0;
+    expect(rejectsWrite(), "Accepted overlapping relief features");
+    range.firstVertex = 3;
+    range.vertexCount = 6;
+    expect(rejectsWrite(), "Accepted a relief range beyond the tile vertices");
+    range.vertexCount = 3;
+    range.kind = static_cast<chart::ReliefKind>(255);
+    expect(rejectsWrite(), "Accepted an unknown relief feature kind");
+    range.kind = chart::ReliefKind::geographicLabel;
+    vertex.x += 1;
+    expect(rejectsWrite(), "Accepted a relief label with inconsistent anchors");
     expect(chart::readCache(path).tiles.front().vertices.back().u == vertices.back().u,
         "Failed cache writes replaced the previous mesh");
 

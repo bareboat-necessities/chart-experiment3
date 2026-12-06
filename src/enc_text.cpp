@@ -97,6 +97,12 @@ std::string abbreviations(const OGRFeature& feature, const char* field,
 
 } // namespace
 
+bool reliefGeographicClass(std::string_view layer) {
+    constexpr std::array classes{"LNDARE", "LNDRGN", "BUAARE", "SEAARE", "RIVERS", "LAKARE",
+                                 "CANALS", "DOCARE", "HRBARE", "FAIRWY"};
+    return std::ranges::find(classes, layer) != classes.end();
+}
+
 std::optional<EncLabel> encLabel(std::string_view layer, const OGRFeature& feature) {
     if (layer == "LIGHTS") {
         auto text = encLightCode(feature);

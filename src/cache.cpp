@@ -22,7 +22,8 @@ namespace {
 namespace fs = std::filesystem;
 
 // Advance the little-endian format signature whenever this layout changes.
-constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'};
+constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '3'};
+constexpr std::array<char, 8> previousCacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'};
 constexpr std::size_t maxCacheBytes = 512ULL * 1024 * 1024;
 constexpr std::size_t maxNameBytes = 1024;
 constexpr std::size_t maxTiles = 250'000;
@@ -51,6 +52,13 @@ struct TileHeader {
     float maxMetersPerPixel;
 };
 static_assert(sizeof(TileHeader) == 64);
+
+struct ReliefRangeHeader {
+    std::uint32_t kind;
+    std::uint32_t firstVertex;
+    std::uint32_t vertexCount;
+};
+static_assert(sizeof(ReliefRangeHeader) == 12);
 
 class Reader {
 public:
@@ -199,6 +207,64 @@ bool validVertices(std::span<const Vertex> vertices) {
     return true;
 }
 
+bool validReliefKind(std::uint32_t kind) {
+    return kind == static_cast<std::uint32_t>(ReliefKind::area) ||
+           kind == static_cast<std::uint32_t>(ReliefKind::geographicLabel) ||
+           kind == static_cast<std::uint32_t>(ReliefKind::buoy);
+}
+
+bool validReliefRanges(const Tile& tile) {
+    std::size_t end = 0;
+    for (const auto& range : tile.reliefRanges) {
+        if (!validReliefKind(static_cast<std::uint32_t>(range.kind))) return false;
+        if (range.firstVertex < end || range.firstVertex % 3 || range.firstVertex > tile.vertices.size() ||
+            range.vertexCount == 0 || range.vertexCount % 3 ||
+            range.vertexCount > tile.vertices.size() - range.firstVertex) return false;
+        end = static_cast<std::size_t>(range.firstVertex) + range.vertexCount;
+        if (range.kind != ReliefKind::area) {
+            const auto vertices = std::span(tile.vertices).subspan(range.firstVertex, range.vertexCount);
+            const auto& anchor = vertices.front();
+            if (!std::ranges::all_of(vertices, [&](const Vertex& vertex) {
+                    return vertex.x == anchor.x && vertex.y == anchor.y;
+                })) return false;
+        }
+    }
+    return true;
+}
+
+void readReliefRanges(Reader& reader, Tile& tile) {
+    const auto count = reader.read<std::uint32_t>();
+    if (count > tile.vertices.size() / 3 || count > reader.payloadRemaining() / sizeof(ReliefRangeHeader)) {
+        throw std::runtime_error("Invalid ENC relief range count");
+    }
+    tile.reliefRanges.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto range = reader.read<ReliefRangeHeader>();
+        if (!validReliefKind(range.kind)) {
+            throw std::runtime_error("Invalid ENC relief feature kind");
+        }
+        tile.reliefRanges.push_back({static_cast<ReliefKind>(range.kind), range.firstVertex, range.vertexCount});
+    }
+    if (!validReliefRanges(tile)) throw std::runtime_error("Invalid ENC relief vertex ranges");
+}
+
+void recoverLegacyAreas(Tile& tile) {
+    // Source-less legacy caches have no feature identity. Their solid map
+    // triangles can still supply the background of the relief view.
+    for (std::uint32_t i = 0; i < tile.vertices.size(); i += 3) {
+        const auto triangle = std::span(tile.vertices).subspan(i, 3);
+        if (!std::ranges::all_of(triangle, [](const Vertex& vertex) {
+                return vertex.u < 0 && vertex.offsetX == 0 && vertex.offsetY == 0;
+            })) continue;
+        auto& ranges = tile.reliefRanges;
+        if (!ranges.empty() && ranges.back().firstVertex + ranges.back().vertexCount == i) {
+            ranges.back().vertexCount += 3;
+        } else {
+            ranges.push_back({ReliefKind::area, i, 3});
+        }
+    }
+}
+
 bool validView(const View& view) {
     return std::isfinite(view.metersPerPixel) && view.metersPerPixel > 0.0 && view.metersPerPixel <= worldWidth &&
            std::abs(view.center.x) <= worldWidth * 0.5 && std::abs(view.center.y) <= worldWidth * 0.5 &&
@@ -209,7 +275,8 @@ bool validView(const View& view) {
 
 Chart readCache(const fs::path& path) {
     Reader reader(path);
-    if (reader.read<std::array<char, cacheMagic.size()>>() != cacheMagic) {
+    const auto format = reader.read<std::array<char, cacheMagic.size()>>();
+    if (format != cacheMagic && format != previousCacheMagic) {
         throw std::runtime_error("Unsupported ENC render cache version");
     }
     const auto header = reader.read<ChartHeader>();
@@ -239,6 +306,11 @@ Chart readCache(const fs::path& path) {
         if (!validVertices(geometry.vertices)) {
             throw std::runtime_error("Invalid ENC render cache vertices");
         }
+        if (format == cacheMagic) {
+            readReliefRanges(reader, geometry);
+        } else {
+            recoverLegacyAreas(geometry);
+        }
     }
     reader.finish();
     return result;
@@ -263,11 +335,15 @@ void writeCache(const fs::path& path, const Chart& chart) {
         const TileHeader tile{geometry.origin, geometry.bounds, geometry.vertices.size(),
                               geometry.order, geometry.maxMetersPerPixel};
         if (!validTile(tile) || tile.vertexCount > maxCacheBytes / sizeof(Vertex) ||
-            !validVertices(geometry.vertices)) {
+            !validVertices(geometry.vertices) || !validReliefRanges(geometry)) {
             throw std::runtime_error("Cannot cache invalid ENC tile");
         }
         writer.write(tile);
         writer.write(geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex));
+        writer.write(static_cast<std::uint32_t>(geometry.reliefRanges.size()));
+        for (const auto& range : geometry.reliefRanges) {
+            writer.write(ReliefRangeHeader{static_cast<std::uint32_t>(range.kind), range.firstVertex, range.vertexCount});
+        }
     }
     writer.finish();
     publication.publish();

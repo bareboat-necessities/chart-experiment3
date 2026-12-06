@@ -8,10 +8,8 @@ layout(location = 4) in float offsetScale;
 layout(location = 0) out vec4 color;
 layout(location = 1) out vec2 texturePosition;
 layout(location = 2) flat out uint usesAtlas;
-layout(location = 3) flat out uint areaFill;
 
 layout(constant_id = 0) const bool srgbTarget = false;
-layout(constant_id = 1) const bool reliefOverlay = false;
 
 layout(push_constant) uniform Transform {
     vec2 tileCenter;
@@ -21,6 +19,7 @@ layout(push_constant) uniform Transform {
     vec2 cameraUp;
     float pixelsPerMeter;
     uint oriented;
+    uint uprightOffsets;
 } transform;
 
 vec3 toLinear(vec3 srgb) {
@@ -44,12 +43,11 @@ void main() {
         projected = cameraSpace(projected);
         // Solid strokes and world-sized marks follow the chart. Screen-sized
         // atlas text, soundings and aid symbols stay upright at their anchors.
-        if (uv.x < 0.0 || offsetScale > 0.0) offset = cameraSpace(offset);
+        if (transform.uprightOffsets == 0u && (uv.x < 0.0 || offsetScale > 0.0)) offset = cameraSpace(offset);
     }
     gl_Position = vec4(transform.tileCenter + projected * transform.worldToClip +
-                       offset * transform.pixelToClip, reliefOverlay ? 1.0 : 0.0, 1.0);
+                       offset * transform.pixelToClip, 0.0, 1.0);
     color = vec4(srgbTarget ? toLinear(rgba.rgb) : rgba.rgb, rgba.a);
     texturePosition = uv;
     usesAtlas = uv.x >= 0.0 ? 1u : 0u;
-    areaFill = usesAtlas == 0u && all(equal(pixelOffset, vec2(0.0))) ? 1u : 0u;
 }

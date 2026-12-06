@@ -18,11 +18,13 @@
 #include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <numbers>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -34,6 +36,10 @@ constexpr std::size_t framesInFlight = 2;
 constexpr VkDeviceSize mebibyte = 1024U * 1024;
 constexpr VkDeviceSize pageBytes = 2 * mebibyte;
 constexpr double symbolMargin = 96.0;
+constexpr double reliefBuoyGroundLimit = 4.0;
+constexpr double earthRadius = worldWidth / (2.0 * std::numbers::pi);
+constexpr float landExaggeration = 2.0F;
+constexpr float depthExaggeration = 12.0F;
 constexpr VkFormat textureFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
 void check(VkResult result, const char* operation) {
@@ -241,7 +247,17 @@ struct ResidentTile {
 struct VisibleTile {
     const Tile* tile{};
     double shift{};
+    std::uint32_t firstVertex{};
+    std::uint32_t vertexCount{};
     ResidentTile geometry;
+};
+
+struct ReliefAnnotation {
+    ReliefKind kind;
+    const Chart* chart;
+    Point anchor;
+    Bounds pixels;
+    std::vector<VisibleTile> ranges;
 };
 
 struct Upload {
@@ -294,6 +310,7 @@ struct ChartTransform {
     std::array<float, 2> cameraUp;
     float pixelsPerMeter;
     std::uint32_t oriented;
+    std::uint32_t uprightOffsets;
 };
 
 struct RasterTransform {
@@ -310,6 +327,8 @@ struct ReliefTransform {
     float depthScale;
     float groundToMercator;
     float heightLimit;
+    float landExaggeration;
+    float depthExaggeration;
 };
 
 struct ReliefGeometry {
@@ -323,11 +342,11 @@ struct VisibleRelief {
     double shift;
 };
 
-enum class DrawPass { chart, raster, relief, reliefOverlay };
+enum class DrawPass { chart, raster, relief };
 
-static_assert(sizeof(ChartTransform) == 48);
+static_assert(sizeof(ChartTransform) == 52);
 static_assert(sizeof(RasterTransform) == 32);
-static_assert(sizeof(ReliefTransform) == 52);
+static_assert(sizeof(ReliefTransform) == 60);
 static_assert(sizeof(ReliefVertex) == 24);
 
 double dot(Point a, Point b) {
@@ -335,11 +354,29 @@ double dot(Point a, Point b) {
 }
 
 double reliefHeight(double elevation, double groundToMercator, double limit) {
-    // Match the continuous displacement in relief.vert.
-    const auto depth = std::max(0.0, -elevation);
-    const auto boost = 11.0 * (std::min(40.0, depth) + 100.0 * -std::expm1(-std::max(0.0, depth - 40.0) / 100.0));
-    const auto raw = (elevation - boost) * groundToMercator;
-    return raw * (limit / (limit + std::abs(raw)));
+    // Match relief.vert, preserving the full exaggeration until off-screen relief needs compression.
+    const auto raw = elevation * (elevation < 0.0 ? depthExaggeration : landExaggeration) * groundToMercator;
+    const auto linearLimit = limit * 0.5;
+    const auto excess = std::max(std::abs(raw) - linearLimit, 0.0);
+    return std::copysign(std::min(std::abs(raw), linearLimit) - linearLimit * std::expm1(-excess / linearLimit), raw);
+}
+
+Bounds annotationBounds(const VisibleTile& draw, View view, ViewBasis basis) {
+    const Point delta{draw.tile->origin.x + draw.shift - view.center.x,
+                      draw.tile->origin.y - view.center.y};
+    const auto vertices = std::span{draw.tile->vertices}.subspan(draw.firstVertex, draw.vertexCount);
+    Bounds bounds;
+    for (const auto& vertex : vertices) {
+        double scale = 1.0;
+        if (vertex.offsetScale != 0.0F) {
+            const double worldScale = std::abs(vertex.offsetScale) / view.metersPerPixel;
+            scale = vertex.offsetScale < 0.0F ? std::min(worldScale, 1.0) : worldScale;
+        }
+        const Point position{delta.x + vertex.x, delta.y + vertex.y};
+        bounds.include({dot(position, basis.horizontal) / view.metersPerPixel + vertex.offsetX * scale,
+                        dot(position, basis.vertical) / view.metersPerPixel + vertex.offsetY * scale});
+    }
+    return bounds;
 }
 
 } // namespace
@@ -397,7 +434,7 @@ private:
     std::size_t recordRelief(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const;
     void recordRaster(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const;
     std::size_t recordNative(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height,
-                             VkPipeline pipeline) const;
+                             std::span<const VisibleTile> draws, bool uprightOffsets = false) const;
     std::size_t recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                             int width, int height) const;
     void readGpuTime(std::size_t frame);
@@ -440,7 +477,6 @@ private:
     VkPipeline rasterPipeline_{};
     VkPipelineLayout reliefLayout_{};
     VkPipeline reliefPipeline_{};
-    VkPipeline reliefOverlayPipeline_{};
     VkFormat depthFormat_{VK_FORMAT_UNDEFINED};
     bool reliefEnabled_{};
     std::vector<std::unique_ptr<ReliefGeometry>> reliefGeometry_;
@@ -460,6 +496,7 @@ private:
     AttachmentImage depth_;
     bool swapchainDirty_{true};
     std::vector<VisibleTile> visible_;
+    std::size_t reliefAreaCount_{};
     std::optional<View> selectedView_;
     int selectedWidth_{}, selectedHeight_{};
     std::vector<std::unique_ptr<Page>> pages_;
@@ -481,7 +518,6 @@ Renderer::Impl::~Impl() {
         vkDestroyPipeline(device_, pipeline_, nullptr);
         vkDestroyPipeline(device_, rasterPipeline_, nullptr);
         vkDestroyPipeline(device_, reliefPipeline_, nullptr);
-        vkDestroyPipeline(device_, reliefOverlayPipeline_, nullptr);
         vkDestroyRenderPass(device_, renderPass_, nullptr);
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
         vkDestroyPipelineLayout(device_, rasterLayout_, nullptr);
@@ -777,12 +813,10 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     vkDestroyPipeline(device_, pipeline_, nullptr);
     vkDestroyPipeline(device_, rasterPipeline_, nullptr);
     vkDestroyPipeline(device_, reliefPipeline_, nullptr);
-    vkDestroyPipeline(device_, reliefOverlayPipeline_, nullptr);
     vkDestroyRenderPass(device_, renderPass_, nullptr);
     pipeline_ = {};
     rasterPipeline_ = {};
     reliefPipeline_ = {};
-    reliefOverlayPipeline_ = {};
     renderPass_ = {};
 
     VkAttachmentDescription colorAttachment{};
@@ -847,7 +881,6 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     }
     if (hasDepth) {
         createDrawPipeline(format, DrawPass::relief, reliefPipeline_);
-        createDrawPipeline(format, DrawPass::reliefOverlay, reliefOverlayPipeline_);
     }
 }
 
@@ -855,16 +888,13 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
     using Words = std::span<const std::uint32_t>;
     const bool rasterOverlay = pass == DrawPass::raster;
     const bool relief = pass == DrawPass::relief;
-    const bool reliefOverlay = pass == DrawPass::reliefOverlay;
     const Shader vertex(device_, relief ? Words(relief_vert_spv)
                                         : rasterOverlay ? Words(raster_vert_spv) : Words(chart_vert_spv));
     const Shader fragment(device_, relief ? Words(relief_frag_spv)
                                           : rasterOverlay ? Words(raster_frag_spv) : Words(chart_frag_spv));
-    const std::array<VkBool32, 2> options{srgbFormat(format), reliefOverlay};
-    const std::array<VkSpecializationMapEntry, 2> map{{{0, 0, sizeof(VkBool32)},
-                                                     {1, sizeof(VkBool32), sizeof(VkBool32)}}};
-    const VkSpecializationInfo specialization{rasterOverlay || relief ? 1U : 2U, map.data(), sizeof(options),
-                                              options.data()};
+    const VkBool32 srgbTarget = srgbFormat(format);
+    const VkSpecializationMapEntry map{0, 0, sizeof(srgbTarget)};
+    const VkSpecializationInfo specialization{1, &map, sizeof(srgbTarget), &srgbTarget};
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -912,9 +942,9 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     multisample.rasterizationSamples = samples_;
     auto depth = vkInfo<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-    depth.depthTestEnable = relief || reliefOverlay;
+    depth.depthTestEnable = relief;
     depth.depthWriteEnable = relief;
-    depth.depthCompareOp = reliefOverlay ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_LESS;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.blendEnable = VK_TRUE;
     attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -1332,14 +1362,13 @@ void Renderer::Impl::prepareRelief(View view, int width, int height) {
     visibleRelief_.clear();
     if (!usesRelief(view) || !reliefPipeline_) return;
 
-    constexpr auto radius = worldWidth / (2.0 * std::numbers::pi);
     const auto radians = view.tilt * std::numbers::pi / 180.0;
     const double sine = std::sin(radians), cosine = std::cos(radians);
     const auto basis = viewBasis(view);
     const Point forward{-basis.horizontal.y, basis.horizontal.x};
     const double halfWidth = width * view.metersPerPixel * 0.5;
     const double halfHeight = height * view.metersPerPixel * 0.5;
-    reliefGroundScale_ = std::cosh(view.center.y / radius);
+    reliefGroundScale_ = std::cosh(view.center.y / earthRadius);
     reliefHeightLimit_ = std::max(1.0, 0.7 * halfHeight / sine);
     depthHalfSpan_ = 1.0;
     for (auto& item : reliefGeometry_) {
@@ -1389,7 +1418,7 @@ std::size_t Renderer::Impl::recordRelief(VkCommandBuffer commands, View view, Vi
          static_cast<float>(-2.0 / (height * view.metersPerPixel))},
         static_cast<float>(std::cos(radians)), static_cast<float>(std::sin(radians)),
         static_cast<float>(0.49 / depthHalfSpan_), static_cast<float>(reliefGroundScale_),
-        static_cast<float>(reliefHeightLimit_)};
+        static_cast<float>(reliefHeightLimit_), landExaggeration, depthExaggeration};
     constexpr VkDeviceSize bufferOffset{};
     for (auto draw : visibleRelief_) {
         const auto& geometry = *draw.geometry;
@@ -1414,13 +1443,20 @@ void Renderer::Impl::selectTiles(View view, int width, int height) {
     selectedWidth_ = width;
     selectedHeight_ = height;
     visible_.clear();
+    reliefAreaCount_ = 0;
     const Bounds footprint = viewportBounds(view, {static_cast<double>(width), static_cast<double>(height)},
                                              symbolMargin);
     const double halfX = (width * 0.5 + symbolMargin) * view.metersPerPixel;
     const double halfY = (height * 0.5 + symbolMargin) * view.metersPerPixel;
     const bool oriented = view.rotation != 0.0 || view.tilt != 0.0;
+    const bool steep = usesRelief(view);
+    const bool buoysVisible = steep &&
+        view.metersPerPixel / std::cosh(view.center.y / earthRadius) <= reliefBuoyGroundLimit;
     const auto basis = viewBasis(view);
-    for (const auto& ordered : charts_) {
+    std::vector<ReliefAnnotation> annotations;
+    std::map<std::tuple<ReliefKind, std::size_t, double, double>, std::size_t> byAnchor;
+    for (std::size_t chartIndex = 0; chartIndex < charts_.size(); ++chartIndex) {
+        const auto& ordered = charts_[chartIndex];
         const auto& chart = *ordered.chart;
         if (!chart.bounds.valid()) {
             continue;
@@ -1447,12 +1483,57 @@ void Renderer::Impl::selectTiles(View view, int width, int height) {
                 continue;
             }
             for (const auto* tile : ordered.tiles) {
-                if (intersects(tile->bounds) &&
-                    (tile->maxMetersPerPixel == 0 || view.metersPerPixel <= tile->maxMetersPerPixel)) {
-                    visible_.push_back({tile, shift, {}});
+                if (!intersects(tile->bounds) ||
+                    (tile->maxMetersPerPixel != 0 && view.metersPerPixel > tile->maxMetersPerPixel)) continue;
+                if (!steep) {
+                    visible_.push_back({tile, shift, 0, static_cast<std::uint32_t>(tile->vertices.size()), {}});
+                    continue;
+                }
+                for (const auto& range : tile->reliefRanges) {
+                    if (range.kind == ReliefKind::buoy && !buoysVisible) continue;
+                    const VisibleTile draw{tile, shift, range.firstVertex, range.vertexCount, {}};
+                    if (range.kind == ReliefKind::area) {
+                        visible_.push_back(draw);
+                        continue;
+                    }
+                    const auto& vertex = tile->vertices[range.firstVertex];
+                    const Point anchor{tile->origin.x + shift + vertex.x, tile->origin.y + vertex.y};
+                    const auto [entry, inserted] = byAnchor.try_emplace(
+                        std::tuple{range.kind, chartIndex, anchor.x, anchor.y}, annotations.size());
+                    if (inserted) {
+                        annotations.push_back({range.kind, &chart, anchor, {}, {}});
+                    }
+                    auto& annotation = annotations[entry->second];
+                    annotation.pixels.merge(annotationBounds(draw, view, basis));
+                    annotation.ranges.push_back(draw);
                 }
             }
         }
+    }
+    if (!steep) return;
+
+    reliefAreaCount_ = visible_.size();
+    const Bounds screen{-width * 0.5, -height * 0.5, width * 0.5, height * 0.5};
+    std::erase_if(annotations, [&](const auto& annotation) { return !annotation.pixels.intersects(screen); });
+    // Give place names first choice of space. Within a group, favor the center
+    // of the view, then more detailed charts for features at the same position.
+    std::ranges::sort(annotations, {}, [](const ReliefAnnotation& annotation) {
+        const auto center = annotation.pixels.center();
+        const auto band = annotation.chart->usageBand;
+        const auto scale = annotation.chart->compilationScale;
+        return std::tuple{annotation.kind != ReliefKind::geographicLabel, dot(center, center),
+                          std::numeric_limits<std::uint32_t>::max() - band,
+                          scale != 0 ? scale : std::numeric_limits<std::uint32_t>::max(),
+                          std::string_view(annotation.chart->name), annotation.anchor.x, annotation.anchor.y};
+    });
+    std::vector<Bounds> occupied;
+    for (const auto& annotation : annotations) {
+        const double gap = annotation.kind == ReliefKind::geographicLabel ? 8.0 : 3.0;
+        const auto& pixels = annotation.pixels;
+        const Bounds box{pixels.west - gap, pixels.south - gap, pixels.east + gap, pixels.north + gap};
+        if (std::ranges::any_of(occupied, [&](Bounds earlier) { return box.intersects(earlier); })) continue;
+        occupied.push_back(box);
+        visible_.insert(visible_.end(), annotation.ranges.begin(), annotation.ranges.end());
     }
 }
 
@@ -1662,15 +1743,15 @@ std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t 
     vkCmdSetScissor(commands, 0, 1, &render.renderArea);
 
     const auto basis = viewBasis(view);
-    auto draws = recordNative(commands, view, basis, width, height, pipeline_);
+    const auto native = std::span<const VisibleTile>{visible_};
+    std::size_t draws{};
     if (usesRelief(view)) {
-        const auto reliefDraws = recordRelief(commands, view, basis, width, height);
-        if (reliefDraws) {
-            // Restore symbols and strokes where relief replaced the background.
-            // The depth mask keeps the original rendering everywhere else.
-            draws += reliefDraws + recordNative(commands, view, basis, width, height, reliefOverlayPipeline_);
-        }
+        // Keep planar area colors in relief gaps, then draw only the selected annotations.
+        draws += recordNative(commands, view, basis, width, height, native.first(reliefAreaCount_));
+        draws += recordRelief(commands, view, basis, width, height);
+        draws += recordNative(commands, view, basis, width, height, native.subspan(reliefAreaCount_), true);
     } else {
+        draws = recordNative(commands, view, basis, width, height, native);
         recordRaster(commands, view, basis, width, height);
     }
     vkCmdEndRenderPass(commands);
@@ -1678,8 +1759,9 @@ std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t 
 }
 
 std::size_t Renderer::Impl::recordNative(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height,
-                                        VkPipeline pipeline) const {
-    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                                        std::span<const VisibleTile> draws, bool uprightOffsets) const {
+    if (draws.empty()) return 0;
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
     vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                             0, 1, &symbolTexture_->descriptor, 0, nullptr);
     const double scaleX = 2.0 / (width * view.metersPerPixel);
@@ -1688,18 +1770,19 @@ std::size_t Renderer::Impl::recordNative(VkCommandBuffer commands, View view, Vi
     const VkDeviceSize bufferOffset{};
     const Page* boundPage{};
     std::size_t drawCount{};
-    for (std::size_t index = 0; index < visible_.size();) {
-        const auto& draw = visible_[index++];
-        auto count = static_cast<std::uint32_t>(draw.tile->vertices.size());
+    for (std::size_t index = 0; index < draws.size();) {
+        const auto& draw = draws[index++];
+        const auto firstVertex = draw.geometry.firstVertex + draw.firstVertex;
+        auto count = draw.vertexCount;
         // Contiguous tiles with identical transforms can share a draw without changing paint order.
-        while (index < visible_.size()) {
-            const auto& next = visible_[index];
+        while (index < draws.size()) {
+            const auto& next = draws[index];
             if (next.geometry.page != draw.geometry.page || next.shift != draw.shift ||
                 next.tile->origin.x != draw.tile->origin.x || next.tile->origin.y != draw.tile->origin.y ||
-                next.geometry.firstVertex != draw.geometry.firstVertex + count) {
+                next.geometry.firstVertex + next.firstVertex != firstVertex + count) {
                 break;
             }
-            count += static_cast<std::uint32_t>(next.tile->vertices.size());
+            count += next.vertexCount;
             ++index;
         }
         if (boundPage != draw.geometry.page) {
@@ -1715,9 +1798,9 @@ std::size_t Renderer::Impl::recordNative(VkCommandBuffer commands, View view, Vi
             {2.0F / static_cast<float>(width), -2.0F / static_cast<float>(height)},
             {static_cast<float>(basis.horizontal.x), static_cast<float>(basis.horizontal.y)},
             {static_cast<float>(basis.vertical.x), static_cast<float>(basis.vertical.y)},
-            static_cast<float>(1.0 / view.metersPerPixel), oriented};
+            static_cast<float>(1.0 / view.metersPerPixel), oriented, uprightOffsets ? 1U : 0U};
         vkCmdPushConstants(commands, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
-        vkCmdDraw(commands, count, 1, draw.geometry.firstVertex, 0);
+        vkCmdDraw(commands, count, 1, firstVertex, 0);
         ++drawCount;
     }
     return drawCount;
