@@ -97,7 +97,7 @@ The relief mesh follows the finest loaded ENC land and water polygons, including
 
 ENC soundings, depth contours, and known shoal depths constrain the seabed at their charted positions. In overlapping charts, the larger-scale ENC takes precedence. NOAA ETOPO fills gaps and guides the shape between charted depths to soften interpolation ridges. The shoreline's zero height is a display reference. Soundings retain their charted values. [NOAA ETOPO 2022](https://www.ncei.noaa.gov/products/etopo-global-relief-model) · [USGS 3DEP](https://www.usgs.gov/3d-elevation-program)
 
-The relief queue downloads tiles for the visible view first, then nearby tiles by distance within `--prefetch-nm`. ENC downloads take priority. Relief preparation can use visible ENC sources already on disk while nearby downloads continue. Each relief host has one active transfer at a time. Downloaded elevation grids and prepared ENC terrain are cached for offline use. NOAA archives, local exchange-set ZIPs, and loose ENC cells all supply detail. The optional NOAA raster portrayal applies through 60°.
+The relief queue downloads tiles for the visible view first, then nearby tiles by distance within `--prefetch-nm`. ENC downloads take priority. Relief preparation can use visible ENC sources already on disk while nearby downloads continue. Each relief host has one active transfer at a time. Downloaded elevation grids, prepared ENC terrain and finished relief meshes are cached for offline use. A relief tile whose inputs are unchanged reloads from its cached mesh. NOAA archives, local exchange-set ZIPs, and loose ENC cells all supply detail. The optional NOAA raster portrayal applies through 60°.
 
 ```sh
 chartplotter --cell US5BOSCD --rotation 35 --tilt 75

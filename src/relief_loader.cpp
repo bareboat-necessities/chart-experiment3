@@ -1,5 +1,6 @@
 #include "relief_loader.hpp"
 
+#include "charts.hpp"
 #include "enc_relief.hpp"
 #include "navigation.hpp"
 #include "noaa.hpp"
@@ -13,15 +14,19 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <mutex>
 #include <numbers>
 #include <ogr_api.h>
 #include <ogr_geometry.h>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+
+#include <sys/stat.h>
 #include <tuple>
 
 namespace chart {
@@ -776,6 +781,27 @@ private:
         preparationFinished();
     }
 
+    // Names every input of a mesh, so a stored mesh is reused only when the
+    // tile, rasters and prepared ENC data are all unchanged.
+    static std::optional<std::string> meshCacheKey(ReliefTile tile, const MeshInput& input) {
+        std::ostringstream key;
+        key.imbue(std::locale::classic());
+        key.precision(std::numeric_limits<double>::max_digits10);
+        key << RELIEF_MESH_VERSION << '|' << tile.zoom << ',' << tile.x << ',' << tile.y << '|' << meshIntervals(tile);
+        for (const auto& raster : input.rasters) {
+            struct stat info {};
+            if (::stat(raster.path.c_str(), &info) != 0) return std::nullopt;
+            key << '|' << raster.path.string() << ':' << info.st_size << ':' << info.st_mtim.tv_sec << '.'
+                << info.st_mtim.tv_nsec << ':' << raster.offsetMeters << ':' << raster.landOnly << ':'
+                << static_cast<int>(raster.kind);
+        }
+        for (const auto& layer : input.enc) {
+            if (!layer.data || layer.data->cacheKey.empty()) return std::nullopt;
+            key << '|' << layer.resolution.first << ',' << layer.resolution.second << ':' << layer.data->cacheKey;
+        }
+        return key.str();
+    }
+
     static ReliefMesh buildMesh(ReliefTile tile, const MeshInput& input, std::stop_token stop) {
         const auto limit = tileWithHalo(tile);
         const auto centerX = limit.center().x;
@@ -832,7 +858,13 @@ private:
             std::string error;
             try {
                 if (!input.rasters.empty() || !input.enc.empty()) {
-                    auto result = buildMesh(tile.id, input, token);
+                    // Reuse a mesh built from identical inputs in this or an earlier session.
+                    const auto key = meshCacheKey(tile.id, input);
+                    const auto file = key ? cache_ / "relief-mesh-v1" / (encSourcesFingerprint({}, token, *key) + ".mesh")
+                                          : fs::path{};
+                    auto stored = file.empty() ? std::nullopt : readReliefMesh(file);
+                    auto result = stored ? std::move(*stored) : buildMesh(tile.id, input, token);
+                    if (!stored && !file.empty() && !token.stop_requested()) writeReliefMesh(file, result);
                     if (!result.indices.empty() || !result.shorelines.empty()) {
                         mesh = std::make_shared<ReliefMesh>(std::move(result));
                     }

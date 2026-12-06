@@ -18,6 +18,9 @@ struct EncReliefData {
     std::vector<unsigned char> landWkb;
     // DEPARE and DRGARE polygons define charted water, including drying areas.
     std::vector<unsigned char> waterWkb;
+    // Names this prepared snapshot of the cell, so relief meshes built from
+    // it can be cached. Empty when the data has no stable source.
+    std::string cacheKey{};
 };
 
 // The charted terrain rasters supply interpolated detail. Observations and

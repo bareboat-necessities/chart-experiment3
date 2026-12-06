@@ -4,8 +4,13 @@
 
 #include "elevation_raster.hpp"
 #include "gdal_registration.hpp"
+#include "xxhash64.hpp"
 
 #include <array>
+#include <algorithm>
+#include <type_traits>
+#include <fstream>
+#include <cstring>
 #include <charconv>
 #include <cstdlib>
 #include <gdal_priv.h>
@@ -15,6 +20,11 @@
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <functional>
+#include <cmath>
+#include <ogr_spatialref.h>
+#include <unistd.h>
+#include <thread>
 
 namespace chart {
 namespace {
@@ -66,64 +76,84 @@ void alignEtopoGrid(GDALDataset& input, std::array<double, 6>& transform, double
     transform[0] -= std::round((center - targetLongitude) / 360.0) * 360.0;
 }
 
-class NetCdfCopy {
-public:
-    NetCdfCopy() = default;
-    NetCdfCopy(const NetCdfCopy&) = delete;
-    NetCdfCopy& operator=(const NetCdfCopy&) = delete;
-
-    ~NetCdfCopy() {
-        if (!directory_.empty()) {
-            std::error_code error;
-            fs::remove_all(directory_, error);
+const OGRSpatialReference& spatialReference(int epsg) {
+    // Looking up a projection in the PROJ database is slow. Keep one per
+    // thread, as GDAL does not share these objects across threads safely.
+    thread_local std::map<int, OGRSpatialReference> references;
+    auto [found, inserted] = references.try_emplace(epsg);
+    if (inserted) {
+        if (found->second.importFromEPSG(epsg) != OGRERR_NONE) {
+            references.erase(found);
+            throw std::runtime_error("Cannot initialize EPSG:" + std::to_string(epsg));
         }
     }
+    return found->second;
+}
 
-    fs::path toGeoTiff(const fs::path& source, double targetLongitude, std::stop_token stop) {
-        // Experiment 1 samples GeoTIFF or HGT. ERDDAP serves signed NOAA
-        // elevation samples in NetCDF, so copy the numeric band and georeference.
-        registerGdalDrivers();
-        constexpr std::array<const char*, 2> drivers{"netCDF", nullptr};
-        Dataset input(static_cast<GDALDataset*>(GDALOpenEx(source.c_str(), GDAL_OF_RASTER,
-                      drivers.data(), nullptr, nullptr)), &GDALClose);
-        auto* tiff = GetGDALDriverManager()->GetDriverByName("GTiff");
-        std::array<double, 6> transform{};
-        if (!input || !tiff || input->GetRasterCount() != 1 ||
-            input->GetRasterXSize() > maxNetCdfDimension || input->GetRasterYSize() > maxNetCdfDimension ||
-            input->GetGeoTransform(transform.data()) != CE_None) {
-            throw std::runtime_error("Invalid NOAA NetCDF relief grid " + source.string());
+// Experiment 1 samples GeoTIFF or HGT. ERDDAP serves signed NOAA elevation
+// samples in NetCDF, so copy the numeric band and georeference it. The copy
+// is kept beside the download and reused until the download is replaced,
+// instead of being converted again for every mesh built from it.
+fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::stop_token stop) {
+    registerGdalDrivers();
+    constexpr std::array<const char*, 2> drivers{"netCDF", nullptr};
+    Dataset input(static_cast<GDALDataset*>(GDALOpenEx(source.c_str(), GDAL_OF_RASTER,
+                  drivers.data(), nullptr, nullptr)), &GDALClose);
+    auto* tiff = GetGDALDriverManager()->GetDriverByName("GTiff");
+    std::array<double, 6> transform{};
+    if (!input || !tiff || input->GetRasterCount() != 1 ||
+        input->GetRasterXSize() > maxNetCdfDimension || input->GetRasterYSize() > maxNetCdfDimension ||
+        input->GetGeoTransform(transform.data()) != CE_None) {
+        throw std::runtime_error("Invalid NOAA NetCDF relief grid " + source.string());
+    }
+    const bool geographic = !input->GetSpatialRef() || input->GetSpatialRef()->IsGeographic();
+    if (geographic) alignEtopoGrid(*input, transform, targetLongitude);
+
+    // The world copy chosen for the target selects the converted file.
+    auto output = source;
+    output += ".x" + std::to_string(std::llround(transform[0] * 1e6)) + ".tif";
+    std::error_code error;
+    const auto converted = fs::last_write_time(output, error);
+    if (!error && converted >= fs::last_write_time(source)) return output;
+
+    auto partial = output;
+    partial += ".partial-" + std::to_string(::getpid()) + "-" +
+               std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const auto discard = [&] { fs::remove(partial, error); };
+    const auto progress = [](double, const char*, void* token) {
+        return static_cast<int>(!static_cast<const std::stop_token*>(token)->stop_requested());
+    };
+    {
+        Dataset raster(tiff->CreateCopy(partial.c_str(), input.get(), false, nullptr, progress, &stop), &GDALClose);
+        if (stop.stop_requested()) {
+            raster.reset();
+            discard();
+            return {};
         }
-
-        auto staging = (fs::temp_directory_path() / "chart-relief-XXXXXX").string();
-        if (!mkdtemp(staging.data())) throw std::runtime_error("Cannot create relief grid staging directory");
-        directory_ = staging;
-        const auto output = directory_ / "elevation.tif";
-        const auto progress = [](double, const char*, void* token) {
-            return static_cast<int>(!static_cast<const std::stop_token*>(token)->stop_requested());
-        };
-        Dataset raster(tiff->CreateCopy(output.c_str(), input.get(), false, nullptr, progress, &stop), &GDALClose);
-        if (stop.stop_requested()) return {};
-        if (!raster) throw std::runtime_error("Cannot decode NOAA NetCDF relief grid " + source.string());
-        if (!input->GetSpatialRef() || input->GetSpatialRef()->IsGeographic()) {
-            alignEtopoGrid(*input, transform, targetLongitude);
+        if (!raster) {
+            discard();
+            throw std::runtime_error("Cannot decode NOAA NetCDF relief grid " + source.string());
         }
         if (raster->SetGeoTransform(transform.data()) != CE_None) {
+            raster.reset();
+            discard();
             throw std::runtime_error("Cannot position NOAA NetCDF relief grid " + source.string());
         }
-        if (!raster->GetSpatialRef()) {
-            // ERDDAP's ETOPO grid longitude and latitude are WGS 84 even when
-            // the response omits a `grid_mapping` variable.
-            OGRSpatialReference wgs84;
-            if (wgs84.importFromEPSG(4326) != OGRERR_NONE || raster->SetSpatialRef(&wgs84) != CE_None) {
-                throw std::runtime_error("Cannot georeference NOAA NetCDF relief grid " + source.string());
-            }
+        // ERDDAP's ETOPO grid longitude and latitude are WGS 84 even when
+        // the response omits a `grid_mapping` variable.
+        if (!raster->GetSpatialRef() && raster->SetSpatialRef(&spatialReference(4326)) != CE_None) {
+            raster.reset();
+            discard();
+            throw std::runtime_error("Cannot georeference NOAA NetCDF relief grid " + source.string());
         }
-        return output;
     }
-
-private:
-    fs::path directory_;
-};
+    fs::rename(partial, output, error);
+    if (error) {
+        discard();
+        throw std::runtime_error("Cannot store the converted relief grid " + output.string());
+    }
+    return output;
+}
 
 // Match the diagonal and area-weighted face normals in Experiment 1's Surface.
 // The halo gives each boundary vertex the same incident faces as the next tile.
@@ -225,10 +255,7 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
     std::size_t missingLand = count;
     std::size_t missingSurveyedLand = count;
     std::size_t missingCharted = count;
-    OGRSpatialReference webMercator;
-    if (webMercator.importFromEPSG(3857) != OGRERR_NONE) {
-        throw std::runtime_error("Cannot initialize Web Mercator relief projection");
-    }
+    const auto& webMercator = spatialReference(3857);
     for (const auto& source : rasters) {
         if (stop.stop_requested()) return {};
         const bool encoded = source.kind == ReliefRasterKind::encDepth;
@@ -237,9 +264,8 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
         auto& remaining = encoded ? missingCharted : landDem ? missingSurveyedLand : landOnly ? missingLand : missingSurface;
         if (!encoded && missingCharted == 0 && (landOnly || !modulate)) continue;
         if (remaining == 0) continue;
-        NetCdfCopy netCdf;
         const auto path = source.path.extension() == ".nc" ?
-            netCdf.toGeoTiff(source.path, tile.center().x / metersPerDegree, stop) : source.path;
+            netCdfAsGeoTiff(source.path, tile.center().x / metersPerDegree, stop) : source.path;
         if (stop.stop_requested()) return {};
         const std::array input{harbor::ElevationRaster{path, source.offsetMeters}};
         const auto elevations = harbor::sampleElevationRasters(input, webMercator, tile.west - halo * step,
@@ -862,6 +888,106 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
     appendShorelines(mesh, shorelines, stop);
     if (stop.stop_requested()) return {};
     return mesh;
+}
+
+namespace {
+
+constexpr std::array<char, 8> reliefMeshMagic{'R', 'E', 'L', 'M', 'E', 'S', 'H', '1'};
+constexpr std::uint64_t maxReliefMeshBytes = 256ULL << 20;
+
+struct ReliefMeshHeader {
+    Bounds bounds;
+    Point origin;
+    std::uint64_t vertexCount;
+    std::uint64_t indexCount;
+    std::uint64_t shorelineCount;
+    float minimumElevation;
+    float maximumElevation;
+};
+static_assert(sizeof(ReliefMeshHeader) == 80);
+static_assert(std::is_trivially_copyable_v<ReliefVertex> && sizeof(ReliefVertex) == 28);
+
+} // namespace
+
+std::optional<ReliefMesh> readReliefMesh(const fs::path& path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) return std::nullopt;
+    const auto length = static_cast<std::uint64_t>(input.tellg());
+    if (length < reliefMeshMagic.size() + sizeof(ReliefMeshHeader) + sizeof(std::uint64_t) ||
+        length > maxReliefMeshBytes) {
+        return std::nullopt;
+    }
+    input.seekg(0);
+    std::vector<char> bytes(length);
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(length))) return std::nullopt;
+    const auto payload = length - sizeof(std::uint64_t);
+    Xxh64 checksum;
+    checksum.add(bytes.data(), payload);
+    std::uint64_t expected{};
+    std::memcpy(&expected, bytes.data() + payload, sizeof(expected));
+    if (expected != checksum.value() || !std::equal(reliefMeshMagic.begin(), reliefMeshMagic.end(), bytes.data())) {
+        return std::nullopt;
+    }
+    ReliefMeshHeader header{};
+    std::memcpy(&header, bytes.data() + reliefMeshMagic.size(), sizeof(header));
+    const auto counts = header.vertexCount * sizeof(ReliefVertex) + header.indexCount * sizeof(std::uint32_t) +
+                        header.shorelineCount * sizeof(ReliefVertex);
+    if (header.vertexCount > maxReliefMeshBytes || header.indexCount > maxReliefMeshBytes ||
+        header.shorelineCount > maxReliefMeshBytes ||
+        reliefMeshMagic.size() + sizeof(header) + counts != payload) {
+        return std::nullopt;
+    }
+    ReliefMesh mesh;
+    mesh.bounds = header.bounds;
+    mesh.origin = header.origin;
+    mesh.minimumElevation = header.minimumElevation;
+    mesh.maximumElevation = header.maximumElevation;
+    const char* cursor = bytes.data() + reliefMeshMagic.size() + sizeof(header);
+    const auto take = [&](auto& values, std::uint64_t count) {
+        values.resize(count);
+        std::memcpy(values.data(), cursor, count * sizeof(values[0]));
+        cursor += count * sizeof(values[0]);
+    };
+    take(mesh.vertices, header.vertexCount);
+    take(mesh.indices, header.indexCount);
+    take(mesh.shorelines, header.shorelineCount);
+    if (std::ranges::any_of(mesh.indices, [&](std::uint32_t index) { return index >= mesh.vertices.size(); })) {
+        return std::nullopt;
+    }
+    return mesh;
+}
+
+void writeReliefMesh(const fs::path& path, const ReliefMesh& mesh) {
+    fs::create_directories(path.parent_path());
+    auto partial = path;
+    partial += ".partial-" + std::to_string(::getpid()) + "-" +
+               std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    {
+        std::ofstream output(partial, std::ios::binary | std::ios::trunc);
+        Xxh64 checksum;
+        const auto write = [&](const void* data, std::size_t size) {
+            output.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+            checksum.add(data, size);
+        };
+        const ReliefMeshHeader header{mesh.bounds, mesh.origin, mesh.vertices.size(), mesh.indices.size(),
+                                      mesh.shorelines.size(), mesh.minimumElevation, mesh.maximumElevation};
+        write(reliefMeshMagic.data(), reliefMeshMagic.size());
+        write(&header, sizeof(header));
+        write(mesh.vertices.data(), mesh.vertices.size() * sizeof(ReliefVertex));
+        write(mesh.indices.data(), mesh.indices.size() * sizeof(std::uint32_t));
+        write(mesh.shorelines.data(), mesh.shorelines.size() * sizeof(ReliefVertex));
+        const auto value = checksum.value();
+        output.write(reinterpret_cast<const char*>(&value), sizeof(value));
+        if (!output) {
+            output.close();
+            std::error_code ignored;
+            fs::remove(partial, ignored);
+            return;
+        }
+    }
+    std::error_code error;
+    fs::rename(partial, path, error);
+    if (error) fs::remove(partial, error);
 }
 
 } // namespace chart

@@ -1,8 +1,13 @@
 #include "cache.hpp"
 #include "navigation.hpp"
 #include "noaa.hpp"
+#include "xxhash64.hpp"
 
 #include <zlib.h>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <array>
 #include <bit>
@@ -22,7 +27,9 @@ namespace {
 namespace fs = std::filesystem;
 
 // Advance the little-endian format signature whenever this layout changes.
-constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '3'};
+// Version 4 has the layout of version 3 with an XXH64 trailer instead of CRC-32.
+constexpr std::array<char, 8> cacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '4'};
+constexpr std::array<char, 8> crcCacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '3'};
 constexpr std::array<char, 8> previousCacheMagic{'E', 'N', 'C', 'M', 'E', 'S', 'H', '2'};
 constexpr std::size_t maxCacheBytes = 512ULL * 1024 * 1024;
 constexpr std::size_t maxNameBytes = 1024;
@@ -62,19 +69,36 @@ static_assert(sizeof(ReliefRangeHeader) == 12);
 
 class Reader {
 public:
-    explicit Reader(const fs::path& path) : input_(path, std::ios::binary | std::ios::ate) {
-        const auto length = input_.tellg();
-        if (length < static_cast<std::streamoff>(cacheMagic.size() + sizeof(ChartHeader) + sizeof(std::uint32_t)) ||
-            length > static_cast<std::streamoff>(maxCacheBytes)) {
+    explicit Reader(const fs::path& path) : descriptor_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
+        struct stat info {};
+        if (descriptor_ < 0 || ::fstat(descriptor_, &info) != 0 || !S_ISREG(info.st_mode) ||
+            info.st_size < static_cast<off_t>(cacheMagic.size() + sizeof(ChartHeader) + sizeof(std::uint32_t)) ||
+            info.st_size > static_cast<off_t>(maxCacheBytes)) {
+            if (descriptor_ >= 0) ::close(descriptor_);
             throw std::runtime_error("Cannot open ENC render cache or invalid cache size: " + path.string());
         }
-        input_.seekg(0);
-        remaining_ = static_cast<std::size_t>(length);
+        // The whole file is read once, front to back.
+        ::posix_fadvise(descriptor_, 0, 0, POSIX_FADV_SEQUENTIAL);
+        ::posix_fadvise(descriptor_, 0, 0, POSIX_FADV_WILLNEED);
+        remaining_ = static_cast<std::size_t>(info.st_size);
+    }
+    ~Reader() { ::close(descriptor_); }
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+
+    // The signature selects the checksum, which also covers the signature.
+    std::array<char, 8> format() {
+        std::array<char, 8> magic{};
+        readRaw(magic.data(), magic.size());
+        xxh64_ = magic == cacheMagic;
+        trailer_ = xxh64_ ? sizeof(std::uint64_t) : sizeof(std::uint32_t);
+        checksum(magic.data(), magic.size());
+        return magic;
     }
 
     void read(void* data, std::size_t size) {
         readRaw(data, size);
-        checksum_ = crc32_z(checksum_, static_cast<const Bytef*>(data), size);
+        checksum(data, size);
     }
 
     template<typename T>
@@ -86,28 +110,55 @@ public:
     }
 
     [[nodiscard]] std::size_t payloadRemaining() const {
-        return remaining_ >= sizeof(std::uint32_t) ? remaining_ - sizeof(std::uint32_t) : 0;
+        return remaining_ >= trailer_ ? remaining_ - trailer_ : 0;
     }
 
     void finish() {
-        std::uint32_t expected{};
-        readRaw(&expected, sizeof(expected));
-        if (remaining_ != 0 || checksum_ != expected) {
+        bool matches{};
+        if (xxh64_) {
+            std::uint64_t expected{};
+            readRaw(&expected, sizeof(expected));
+            matches = expected == xxh64.value();
+        } else {
+            std::uint32_t expected{};
+            readRaw(&expected, sizeof(expected));
+            matches = expected == crc_;
+        }
+        if (remaining_ != 0 || !matches) {
             throw std::runtime_error("ENC render cache checksum or length mismatch");
         }
     }
 
+    // Vertices are checked when written; version 4 files are trusted after their checksum.
+    [[nodiscard]] bool validatedOnWrite() const { return xxh64_; }
+
 private:
+    void checksum(const void* data, std::size_t size) {
+        if (xxh64_) {
+            xxh64.add(data, size);
+        } else {
+            crc_ = crc32_z(crc_, static_cast<const Bytef*>(data), size);
+        }
+    }
+
     void readRaw(void* data, std::size_t size) {
-        if (size > remaining_ || !input_.read(static_cast<char*>(data), static_cast<std::streamsize>(size))) {
-            throw std::runtime_error("Truncated ENC render cache");
+        if (size > remaining_) throw std::runtime_error("Truncated ENC render cache");
+        auto* target = static_cast<char*>(data);
+        for (std::size_t done = 0; done < size;) {
+            const auto count = ::read(descriptor_, target + done, size - done);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) throw std::runtime_error("Truncated ENC render cache");
+            done += static_cast<std::size_t>(count);
         }
         remaining_ -= size;
     }
 
-    std::ifstream input_;
+    int descriptor_;
     std::size_t remaining_{};
-    uLong checksum_{crc32(0, Z_NULL, 0)};
+    std::size_t trailer_{sizeof(std::uint64_t)};
+    bool xxh64_{true};
+    Xxh64 xxh64;
+    uLong crc_{crc32(0, Z_NULL, 0)};
 };
 
 class Publication {
@@ -149,12 +200,12 @@ public:
     }
 
     void write(const void* data, std::size_t size) {
-        if (size > maxCacheBytes - sizeof(std::uint32_t) - bytesWritten_) {
+        if (size > maxCacheBytes - sizeof(std::uint64_t) - bytesWritten_) {
             throw std::runtime_error("ENC render cache exceeds 512 MiB per cell");
         }
         output_.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
         bytesWritten_ += size;
-        checksum_ = crc32_z(checksum_, static_cast<const Bytef*>(data), size);
+        checksum_.add(data, size);
     }
 
     template<typename T>
@@ -164,7 +215,7 @@ public:
     }
 
     void finish() {
-        const auto checksum = static_cast<std::uint32_t>(checksum_);
+        const auto checksum = checksum_.value();
         output_.write(reinterpret_cast<const char*>(&checksum), sizeof(checksum));
         output_.close();
     }
@@ -172,7 +223,7 @@ public:
 private:
     std::ofstream output_;
     std::size_t bytesWritten_{};
-    uLong checksum_{crc32(0, Z_NULL, 0)};
+    Xxh64 checksum_;
 };
 
 bool validHeader(const ChartHeader& header) {
@@ -275,8 +326,8 @@ bool validView(const View& view) {
 
 Chart readCache(const fs::path& path) {
     Reader reader(path);
-    const auto format = reader.read<std::array<char, cacheMagic.size()>>();
-    if (format != cacheMagic && format != previousCacheMagic) {
+    const auto format = reader.format();
+    if (format != cacheMagic && format != crcCacheMagic && format != previousCacheMagic) {
         throw std::runtime_error("Unsupported ENC render cache version");
     }
     const auto header = reader.read<ChartHeader>();
@@ -303,10 +354,10 @@ Chart readCache(const fs::path& path) {
         geometry.maxMetersPerPixel = tile.maxMetersPerPixel;
         geometry.vertices.resize(static_cast<std::size_t>(tile.vertexCount));
         reader.read(geometry.vertices.data(), geometry.vertices.size() * sizeof(Vertex));
-        if (!validVertices(geometry.vertices)) {
+        if (!reader.validatedOnWrite() && !validVertices(geometry.vertices)) {
             throw std::runtime_error("Invalid ENC render cache vertices");
         }
-        if (format == cacheMagic) {
+        if (format != previousCacheMagic) {
             readReliefRanges(reader, geometry);
         } else {
             recoverLegacyAreas(geometry);
