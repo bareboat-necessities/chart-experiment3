@@ -1,4 +1,5 @@
 #include "renderer.hpp"
+#include "navigation.hpp"
 
 #include "chart_frag_spv.hpp"
 #include "chart_vert_spv.hpp"
@@ -285,16 +286,22 @@ struct ChartTransform {
     std::array<float, 2> tileCenter;
     std::array<float, 2> worldToClip;
     std::array<float, 2> pixelToClip;
+    std::array<float, 2> cameraRight;
+    std::array<float, 2> cameraUp;
     float pixelsPerMeter;
+    std::uint32_t oriented;
 };
 
 struct RasterTransform {
-    std::array<float, 2> topLeft;
-    std::array<float, 2> bottomRight;
+    std::array<std::array<float, 2>, 4> corners;
 };
 
-static_assert(sizeof(ChartTransform) == 28);
-static_assert(sizeof(RasterTransform) == 16);
+static_assert(sizeof(ChartTransform) == 48);
+static_assert(sizeof(RasterTransform) == 32);
+
+double dot(Point a, Point b) {
+    return a.x * b.x + a.y * b.y;
+}
 
 } // namespace
 
@@ -344,7 +351,7 @@ private:
     void releaseCompletedTextures();
     void uploadTexture(VkCommandBuffer commands, Texture& texture) const;
     void uploadRaster(VkCommandBuffer commands);
-    void recordRaster(VkCommandBuffer commands, View view, double scaleX, double scaleY) const;
+    void recordRaster(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const;
     std::size_t recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                             int width, int height) const;
     void readGpuTime(std::size_t frame);
@@ -1161,13 +1168,18 @@ void Renderer::Impl::clearRaster() {
 void Renderer::Impl::selectTiles(View view, int width, int height) {
     if (selectedView_ && selectedWidth_ == width && selectedHeight_ == height &&
         selectedView_->center.x == view.center.x && selectedView_->center.y == view.center.y &&
-        selectedView_->metersPerPixel == view.metersPerPixel) return;
+        selectedView_->metersPerPixel == view.metersPerPixel && selectedView_->rotation == view.rotation &&
+        selectedView_->tilt == view.tilt) return;
     selectedView_ = view;
     selectedWidth_ = width;
     selectedHeight_ = height;
     visible_.clear();
+    const Bounds footprint = viewportBounds(view, {static_cast<double>(width), static_cast<double>(height)},
+                                             symbolMargin);
     const double halfX = (width * 0.5 + symbolMargin) * view.metersPerPixel;
     const double halfY = (height * 0.5 + symbolMargin) * view.metersPerPixel;
+    const bool oriented = view.rotation != 0.0 || view.tilt != 0.0;
+    const auto basis = viewBasis(view);
     for (const auto& ordered : charts_) {
         const auto& chart = *ordered.chart;
         if (!chart.bounds.valid()) {
@@ -1176,13 +1188,26 @@ void Renderer::Impl::selectTiles(View view, int width, int height) {
         const double nearest = std::round((view.center.x - chart.bounds.center().x) / worldWidth);
         for (int copy = -1; copy <= 1; ++copy) {
             const double shift = (nearest + copy) * worldWidth;
-            const Bounds visibleBounds{view.center.x - shift - halfX, view.center.y - halfY,
-                                       view.center.x - shift + halfX, view.center.y + halfY};
-            if (!chart.bounds.intersects(visibleBounds)) {
+            const Bounds visibleBounds{footprint.west - shift, footprint.south,
+                                       footprint.east - shift, footprint.north};
+            const auto intersects = [&](Bounds bounds) {
+                if (!bounds.intersects(visibleBounds)) return false;
+                if (!oriented) return true;
+                const auto center = bounds.center();
+                const Point delta{center.x + shift - view.center.x, center.y - view.center.y};
+                const Point half{(bounds.east - bounds.west) * 0.5, (bounds.north - bounds.south) * 0.5};
+                // Once the world-axis bounds overlap, test the camera axes too.
+                const auto within = [&](Point axis, double span) {
+                    return std::abs(dot(delta, axis)) <= span + std::abs(axis.x) * half.x +
+                                                        std::abs(axis.y) * half.y;
+                };
+                return within(basis.horizontal, halfX) && within(basis.vertical, halfY);
+            };
+            if (!intersects(chart.bounds)) {
                 continue;
             }
             for (const auto* tile : ordered.tiles) {
-                if (tile->bounds.intersects(visibleBounds) &&
+                if (intersects(tile->bounds) &&
                     (tile->maxMetersPerPixel == 0 || view.metersPerPixel <= tile->maxMetersPerPixel)) {
                     visible_.push_back({tile, shift, {}});
                 }
@@ -1343,24 +1368,19 @@ void Renderer::Impl::uploadRaster(VkCommandBuffer commands) {
     activeRaster_ = std::move(pendingRaster_);
 }
 
-void Renderer::Impl::recordRaster(VkCommandBuffer commands, View view, double scaleX, double scaleY) const {
+void Renderer::Impl::recordRaster(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const {
     if (!activeRaster_) {
         return;
     }
     const auto& bounds = activeRaster_->bounds;
-    const double top = (bounds.north - view.center.y) * scaleY;
-    const double bottom = (bounds.south - view.center.y) * scaleY;
-    if (top >= 1.0 || bottom <= -1.0) {
-        return;
-    }
-
+    const auto footprint = viewportBounds(view, {static_cast<double>(width), static_cast<double>(height)});
+    const double scaleX = 2.0 / (width * view.metersPerPixel);
+    const double scaleY = -2.0 / (height * view.metersPerPixel);
     const double nearest = std::round((view.center.x - bounds.center().x) / worldWidth);
     bool bound = false;
     for (int copy = -1; copy <= 1; ++copy) {
-        const double shift = (nearest + copy) * worldWidth - view.center.x;
-        const double left = (bounds.west + shift) * scaleX;
-        const double right = (bounds.east + shift) * scaleX;
-        if (left >= 1.0 || right <= -1.0) {
+        const double shift = (nearest + copy) * worldWidth;
+        if (!Bounds{bounds.west + shift, bounds.south, bounds.east + shift, bounds.north}.intersects(footprint)) {
             continue;
         }
         if (!bound) {
@@ -1369,9 +1389,13 @@ void Renderer::Impl::recordRaster(VkCommandBuffer commands, View view, double sc
                                     0, 1, &activeRaster_->descriptor, 0, nullptr);
             bound = true;
         }
-        const RasterTransform transform{
-            {static_cast<float>(left), static_cast<float>(top)},
-            {static_cast<float>(right), static_cast<float>(bottom)}};
+        const auto corner = [&](double x, double y) {
+            const Point delta{x + (shift - view.center.x), y - view.center.y};
+            return std::array{static_cast<float>(dot(delta, basis.horizontal) * scaleX),
+                              static_cast<float>(dot(delta, basis.vertical) * scaleY)};
+        };
+        const RasterTransform transform{{corner(bounds.west, bounds.north), corner(bounds.east, bounds.north),
+                                         corner(bounds.west, bounds.south), corner(bounds.east, bounds.south)}};
         vkCmdPushConstants(commands, rasterLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
         vkCmdDraw(commands, 4, 1, 0, 0);
     }
@@ -1398,6 +1422,8 @@ std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t 
 
     const double scaleX = 2.0 / (width * view.metersPerPixel);
     const double scaleY = -2.0 / (height * view.metersPerPixel);
+    const auto basis = viewBasis(view);
+    const auto oriented = view.rotation != 0.0 || view.tilt != 0.0 ? 1U : 0U;
     const VkDeviceSize bufferOffset{};
     const Page* boundPage{};
     std::size_t drawCount{};
@@ -1419,17 +1445,21 @@ std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t 
             boundPage = draw.geometry.page;
             vkCmdBindVertexBuffers(commands, 0, 1, &boundPage->geometry.buffer, &bufferOffset);
         }
+        const Point delta{draw.tile->origin.x + draw.shift - view.center.x,
+                          draw.tile->origin.y - view.center.y};
         const ChartTransform transform{{
-            static_cast<float>((draw.tile->origin.x + draw.shift - view.center.x) * scaleX),
-            static_cast<float>((draw.tile->origin.y - view.center.y) * scaleY)},
+            static_cast<float>(dot(delta, basis.horizontal) * scaleX),
+            static_cast<float>(dot(delta, basis.vertical) * scaleY)},
             {static_cast<float>(scaleX), static_cast<float>(scaleY)},
             {2.0F / static_cast<float>(width), -2.0F / static_cast<float>(height)},
-            static_cast<float>(1.0 / view.metersPerPixel)};
+            {static_cast<float>(basis.horizontal.x), static_cast<float>(basis.horizontal.y)},
+            {static_cast<float>(basis.vertical.x), static_cast<float>(basis.vertical.y)},
+            static_cast<float>(1.0 / view.metersPerPixel), oriented};
         vkCmdPushConstants(commands, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
         vkCmdDraw(commands, count, 1, draw.geometry.firstVertex, 0);
         ++drawCount;
     }
-    recordRaster(commands, view, scaleX, scaleY);
+    recordRaster(commands, view, basis, width, height);
     vkCmdEndRenderPass(commands);
     return drawCount;
 }
@@ -1478,11 +1508,8 @@ void Renderer::Impl::recordPresentation(VkCommandBuffer commands, VkImage image,
 
 void Renderer::Impl::completeSnapshot(const Frame& frame, View view, int width, int height) {
     check(vkWaitForFences(device_, 1, &frame.ready, VK_TRUE, waitForever), "Vulkan snapshot fence wait");
-    const auto halfWidth = width * view.metersPerPixel * 0.5;
-    const auto halfHeight = height * view.metersPerPixel * 0.5;
     Raster snapshot{
-        {view.center.x - halfWidth, view.center.y - halfHeight,
-         view.center.x + halfWidth, view.center.y + halfHeight},
+        viewportBounds(view, {static_cast<double>(width), static_cast<double>(height)}),
         extent_.width, extent_.height, {}};
     snapshot.rgba.resize(static_cast<std::size_t>(extent_.width) * extent_.height * 4);
     std::memcpy(snapshot.rgba.data(), snapshotBuffer_.mapped, snapshot.rgba.size());
@@ -1525,7 +1552,8 @@ void Renderer::Impl::printProfile(double idleTime) {
 bool Renderer::Impl::draw(View view) {
     const auto start = Clock::now();
     if (!std::isfinite(view.center.x) || !std::isfinite(view.center.y) ||
-        !std::isfinite(view.metersPerPixel) || view.metersPerPixel <= 0) {
+        !std::isfinite(view.metersPerPixel) || view.metersPerPixel <= 0 ||
+        !std::isfinite(view.rotation) || !std::isfinite(view.tilt)) {
         throw std::invalid_argument("Invalid chart view");
     }
     int width{}, height{};

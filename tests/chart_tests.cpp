@@ -9,6 +9,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 
@@ -55,6 +56,49 @@ void testNavigation() {
     expect(close(bounds.east - bounds.west, 200.0), "Initial extent crossed the long way around the world");
     navigation.fit(bounds, {500, 200});
     expect(close(std::abs(navigation.view().center.x), chart::worldWidth * 0.5), "Wrong dateline center");
+}
+
+void testOrientation() {
+    const chart::Point viewport{1000, 500};
+    chart::Navigation navigation;
+    navigation.restore({{0, 0}, 1, 90, 60}, viewport);
+    const auto right = navigation.worldAt({600, 250});
+    const auto down = navigation.worldAt({500, 300});
+    expect(close(right.x, 0) && close(right.y, 100), "Clockwise rotation did not turn north to the right");
+    expect(close(down.x, 100) && close(down.y, 0), "Tilt did not compress the rotated vertical axis");
+
+    const auto bounds = chart::viewportBounds(navigation.view(), viewport);
+    expect(close(bounds.west, -500) && close(bounds.east, 500) &&
+           close(bounds.south, -500) && close(bounds.north, 500),
+           "The visible bounds did not account for rotation and tilt");
+
+    const chart::Point anchor{690, 340};
+    const chart::Point destination{235, 110};
+    const auto anchored = navigation.worldAt(anchor);
+    navigation.orient(125, -35, anchor);
+    auto actual = navigation.worldAt(anchor);
+    expect(close(actual.x, anchored.x) && close(actual.y, anchored.y), "Orientation moved its anchor");
+    navigation.transform(0.5, anchor, destination, -80, 100);
+    actual = navigation.worldAt(destination);
+    expect(close(actual.x, anchored.x) && close(actual.y, anchored.y),
+           "A simultaneous drag, zoom, and reorientation moved its anchor");
+    expect(close(navigation.view().rotation, 135) && close(navigation.view().tilt, 60),
+           "Rotation did not wrap or tilt did not clamp");
+
+    navigation.restore({chart::mercator(179.9, 42), 250, 25, 50}, viewport);
+    const auto noaa = chart::noaaViewport(navigation.view(), viewport);
+    expect(noaa.area.west > noaa.area.east, "The oriented NOAA viewport lost its antimeridian crossing");
+    for (const auto& corner : {chart::Point{0, 0}, chart::Point{viewport.x, 0},
+                               chart::Point{0, viewport.y}, viewport}) {
+        const auto world = navigation.worldAt(corner);
+        const double longitude = std::remainder(world.x * (360.0 / chart::worldWidth), 360.0);
+        const double latitude = std::atan(std::sinh(world.y * (2.0 * std::numbers::pi / chart::worldWidth))) *
+                                (180.0 / std::numbers::pi);
+        constexpr double tolerance = 1e-7;
+        expect((longitude >= noaa.area.west - tolerance || longitude <= noaa.area.east + tolerance) &&
+               latitude >= noaa.area.south - tolerance && latitude <= noaa.area.north + tolerance,
+               "The oriented NOAA viewport omitted a visible corner");
+    }
 }
 
 void testNoaaArea(const fs::path& root) {
@@ -157,16 +201,24 @@ void testOfflineCoverage(const fs::path& root) {
 
 void testNoaaSession(const fs::path& root) {
     expect(!chart::readNoaaSession(root), "A missing NOAA session should fall back to normal startup");
-    const chart::NoaaSession source{{{-7900000.123456789, 5200000.987654321}, 3.141592653589793},
+    const chart::NoaaSession source{{{-7900000.123456789, 5200000.987654321}, 3.141592653589793,
+                                    -64.5, 37.25},
                                     {"US5BOSCD", "US5BOSCE"}};
     chart::writeNoaaSession(root, source);
     const auto restored = chart::readNoaaSession(root);
     expect(restored && restored->view.center.x == source.view.center.x &&
            restored->view.center.y == source.view.center.y &&
-           restored->view.metersPerPixel == source.view.metersPerPixel && restored->cells == source.cells,
+           restored->view.metersPerPixel == source.view.metersPerPixel &&
+           restored->view.rotation == source.view.rotation && restored->view.tilt == source.view.tilt &&
+           restored->cells == source.cells,
            "The cached NOAA session changed the viewport or chart IDs");
     std::ofstream(root / "last-noaa-view", std::ios::app) << "unexpected-data\n";
     expect(!chart::readNoaaSession(root), "Accepted a malformed NOAA session");
+    std::ofstream(root / "last-noaa-view") << "NOAA-INTERACTIVE-VIEW-1\n-7900000 5200000 3 1\nUS5BOSCD\n";
+    const auto legacy = chart::readNoaaSession(root);
+    expect(legacy && legacy->view.rotation == 0 && legacy->view.tilt == 0 &&
+           legacy->cells == std::vector<std::string>{"US5BOSCD"},
+           "A legacy NOAA session did not restore as north-up and level");
 }
 
 void testCache(const fs::path& path) {
@@ -254,6 +306,7 @@ int main() {
     int result = 0;
     try {
         testNavigation();
+        testOrientation();
         testNoaaSession(fs::path(temp) / "session");
         testCache(fs::path(temp) / "cache.mesh");
         testNoaaArea(fs::path(temp));
