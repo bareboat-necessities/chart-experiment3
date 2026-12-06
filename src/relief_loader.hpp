@@ -39,6 +39,9 @@ struct ReliefUpdate {
 struct EncReliefCell {
     std::string name;
     Bounds bounds;
+    EncSource source;
+    std::uint32_t compilationScale{};
+    std::uint32_t usageBand{};
 };
 
 class ReliefLoader {

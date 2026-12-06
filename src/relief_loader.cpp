@@ -12,13 +12,17 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <numbers>
+#include <ogr_api.h>
+#include <ogr_geometry.h>
 #include <set>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <tuple>
 
 namespace chart {
 namespace {
@@ -26,8 +30,101 @@ namespace {
 namespace fs = std::filesystem;
 constexpr double radians = std::numbers::pi / 180.0;
 constexpr double earthRadius = 6371008.8;
-constexpr int maxVisible = 24;
-constexpr int meshIntervals = 96;
+constexpr std::size_t maxVisible = 24;
+
+int meshIntervals(ReliefTile tile) {
+    return tile.zoom >= 13 ? 128 : 96;
+}
+
+using EncReliefKey = std::tuple<std::string, fs::path, std::optional<std::size_t>, std::string>;
+
+EncReliefKey encReliefKey(const EncReliefCell& cell) {
+    return {cell.name, cell.source.path, cell.source.archiveIndex, cell.source.fingerprint};
+}
+
+auto detailResolution(const EncReliefCell& cell) {
+    const auto scale = cell.compilationScale ? cell.compilationScale : std::numeric_limits<std::uint32_t>::max();
+    return std::pair{scale, -static_cast<int>(cell.usageBand)};
+}
+
+auto detailRank(const EncReliefCell& cell) {
+    return std::pair{detailResolution(cell), std::string_view(cell.name)};
+}
+
+Bounds segmentBounds(const ReliefContourSegment& segment) {
+    Bounds bounds;
+    bounds.include(segment.start);
+    bounds.include(segment.end);
+    return bounds;
+}
+
+struct ChartCoverage {
+    OGRGeometryUniquePtr geometry;
+    OGRPreparedGeometryUniquePtr index;
+    Bounds bounds;
+    double worldOffset{};
+
+    bool intersects(OGRGeometry& other) const {
+        return index ? OGRPreparedGeometryIntersects(index.get(), OGRGeometry::ToHandle(&other)) != 0
+                     : geometry->Intersects(&other);
+    }
+
+    bool covers(Point point) const {
+        if (point.x < bounds.west || point.x > bounds.east || point.y < bounds.south || point.y > bounds.north) {
+            return false;
+        }
+        OGRPoint candidate(point.x - worldOffset, point.y);
+        return intersects(candidate);
+    }
+};
+
+std::optional<ChartCoverage> chartCoverage(std::span<const unsigned char> wkb, Bounds tile) {
+    OGRGeometry* result{};
+    if (wkb.empty() || OGRGeometryFactory::createFromWkb(wkb.data(), nullptr, &result, wkb.size()) != OGRERR_NONE) {
+        return std::nullopt;
+    }
+    OGRGeometryUniquePtr geometry(result);
+    if (!geometry || geometry->IsEmpty()) return std::nullopt;
+    OGREnvelope envelope;
+    geometry->getEnvelope(&envelope);
+    const double center = (envelope.MinX + envelope.MaxX) * 0.5;
+    const double offset = std::round((tile.center().x - center) / worldWidth) * worldWidth;
+    const Bounds bounds{envelope.MinX + offset, envelope.MinY, envelope.MaxX + offset, envelope.MaxY};
+    if (!tile.intersects(bounds)) return std::nullopt;
+    OGRPreparedGeometryUniquePtr index(OGRCreatePreparedGeometry(OGRGeometry::ToHandle(geometry.get())));
+    return ChartCoverage{std::move(geometry), std::move(index), bounds, offset};
+}
+
+void appendUncovered(ReliefContourSegment segment, std::span<const ChartCoverage> masks,
+                     std::vector<ReliefContourSegment>& output) {
+    const auto bounds = segmentBounds(segment);
+    for (std::size_t i = 0; i < masks.size(); ++i) {
+        const auto& mask = masks[i];
+        if (!bounds.intersects(mask.bounds)) continue;
+        OGRLineString line;
+        line.addPoint(segment.start.x - mask.worldOffset, segment.start.y);
+        line.addPoint(segment.end.x - mask.worldOffset, segment.end.y);
+        if (!mask.intersects(line)) continue;
+        OGRGeometryUniquePtr difference(line.Difference(mask.geometry.get()));
+        if (!difference) continue;
+        const auto append = [&](const auto& visit, const OGRGeometry& part) -> void {
+            const auto type = wkbFlatten(part.getGeometryType());
+            if (type == wkbLineString) {
+                const auto& remaining = *part.toLineString();
+                for (int p = 1; p < remaining.getNumPoints(); ++p) {
+                    const Point start{remaining.getX(p - 1) + mask.worldOffset, remaining.getY(p - 1)};
+                    const Point end{remaining.getX(p) + mask.worldOffset, remaining.getY(p)};
+                    appendUncovered({start, end, segment.elevation}, masks.subspan(i + 1), output);
+                }
+            } else if (type == wkbMultiLineString || type == wkbGeometryCollection) {
+                for (const auto* child : *part.toGeometryCollection()) visit(visit, *child);
+            }
+        };
+        append(append, *difference);
+        return;
+    }
+    output.push_back(segment);
+}
 
 double latitude(double y) {
     return std::atan(std::sinh(y / (metersPerDegree / radians))) / radians;
@@ -40,7 +137,9 @@ Bounds geographic(Bounds bounds) {
 
 struct TileRange {
     int minX, maxX, minY, maxY;
-    [[nodiscard]] int count() const { return (maxX - minX + 1) * (maxY - minY + 1); }
+    [[nodiscard]] std::size_t count() const {
+        return static_cast<std::size_t>(maxX - minX + 1) * (maxY - minY + 1);
+    }
 };
 
 TileRange tileRange(Bounds bounds, int zoom) {
@@ -103,6 +202,17 @@ void sortByDistance(std::vector<ReliefTile>& tiles, Point center) {
 
 enum class Source { etopo, usgs };
 constexpr std::array sources{Source::etopo, Source::usgs};
+
+ReliefTile sourceTile(Source source, ReliefTile tile) {
+    // Oversampling ETOPO's 15 arc-second grid in tiny requests yields no
+    // extra detail. Neighboring fine mesh tiles share a regional crop.
+    constexpr int etopoZoom = 13;
+    if (source == Source::etopo && tile.zoom > etopoZoom) {
+        const int shift = tile.zoom - etopoZoom;
+        return {etopoZoom, tile.x >> shift, tile.y >> shift};
+    }
+    return tile;
+}
 
 std::string_view sourceName(Source source) { return source == Source::etopo ? "etopo" : "3dep"; }
 
@@ -201,7 +311,7 @@ fs::path fetchRaw(const fs::path& cache, Source source, ReliefTile tile, std::st
     const bool etopo = source == Source::etopo;
     const auto output = rawPath(cache, source, tile, etopo ? ".nc" : ".tif");
     auto bounds = reliefTileBounds(tile);
-    const double pad = (bounds.east - bounds.west) / meshIntervals * 2;
+    const double pad = (bounds.east - bounds.west) / meshIntervals(tile) * 2;
     bounds = {bounds.west - pad, bounds.south - pad, bounds.east + pad, bounds.north + pad};
     const auto query = etopo ? etopoQuery(geographic({std::max(-worldWidth * 0.5, bounds.west),
                                                      std::max(-worldWidth * 0.5, bounds.south),
@@ -237,7 +347,7 @@ ReliefSelection selectReliefTiles(View view, Point logicalSize, unsigned prefetc
     if (usesRelief(view)) logicalSize.y *= 1.7;
     const auto footprint = viewportBounds(view, logicalSize, 1);
     auto zoom = static_cast<int>(std::floor(std::clamp(
-        std::log2(worldWidth / (view.metersPerPixel * 384)), 1.0, 14.0)));
+        std::log2(worldWidth / (view.metersPerPixel * 384)), 1.0, 18.0)));
     while (zoom > 1 && tileRange(footprint, zoom).count() > maxVisible) --zoom;
 
     ReliefSelection selection{tilesIn(footprint, zoom), {}};
@@ -302,7 +412,6 @@ public:
         if (cancelled_) return false;
         if (encBusy && !encBusy_) {
             for (const auto& tile : ordered_) stopDownloads(*tile);
-            for (const auto& cell : enc_) cell->stop.request_stop();
         }
         encBusy_ = encBusy;
         auto visible = selection.visible;
@@ -340,7 +449,7 @@ public:
             std::vector<std::pair<double, const EncReliefCell*>> candidates;
             for (const auto& cell : cells) {
                 if (!cell.bounds.valid() || !std::ranges::any_of(visible_, [&](ReliefTile tile) {
-                    return intersects(cell.bounds, reliefTileBounds(tile));
+                    return intersects(cell.bounds, tile);
                 })) continue;
                 const auto x = view.center.x + std::remainder(cell.bounds.center().x - view.center.x, worldWidth);
                 const double xGap = std::max(0.0, std::abs(x - view.center.x) - (cell.bounds.east - cell.bounds.west) / 2);
@@ -348,18 +457,18 @@ public:
                 candidates.emplace_back(std::hypot(xGap, yGap), &cell);
             }
             std::ranges::sort(candidates, {}, [](const auto& item) {
-                return std::pair{item.first, item.second->name};
+                return std::tuple{item.first, detailRank(*item.second), item.second->source.path,
+                                  item.second->source.archiveIndex};
             });
+            std::set<EncReliefKey> selected;
             for (const auto& [distance, candidate] : candidates) {
                 const auto& cell = *candidate;
-                if (std::ranges::any_of(enc_, [&](const auto& selected) {
-                    return selected->cell.name == cell.name;
-                })) continue;
+                const auto key = encReliefKey(cell);
+                if (!selected.insert(key).second) continue;
                 const auto found = std::ranges::find_if(oldEnc, [&](const auto& retained) {
-                    return retained->cell.name == cell.name;
+                    return retained->key == key;
                 });
                 enc_.push_back(found != oldEnc.end() ? *found : std::make_shared<EncPart>(cell));
-                if (enc_.size() == 4) break;
             }
         }
         for (const auto& cell : oldEnc) {
@@ -403,20 +512,38 @@ private:
         std::stop_source stop;
     };
 
+    struct MeshInput {
+        struct Layer {
+            std::pair<std::uint32_t, int> resolution;
+            std::shared_ptr<const EncReliefData> data;
+
+            bool operator==(const Layer&) const = default;
+        };
+
+        std::vector<ReliefRaster> rasters;
+        std::vector<Layer> enc;
+
+        bool operator==(const MeshInput& other) const {
+            return enc == other.enc && std::ranges::equal(rasters, other.rasters, {},
+                                                         &ReliefRaster::path, &ReliefRaster::path);
+        }
+    };
+
     struct Tile {
         explicit Tile(ReliefTile tile) : id(tile) {}
         ReliefTile id;
         bool visible{};
         std::array<Part, sources.size()> parts;
-        std::vector<fs::path> prepared;
+        MeshInput prepared;
         std::shared_ptr<const ReliefMesh> mesh;
         std::stop_source prepareStop;
     };
 
     struct EncPart {
-        explicit EncPart(EncReliefCell value) : cell(std::move(value)) {}
+        explicit EncPart(EncReliefCell value) : cell(std::move(value)), key(encReliefKey(cell)) {}
         EncReliefCell cell;
-        std::optional<ReliefRaster> raster;
+        EncReliefKey key;
+        std::shared_ptr<const EncReliefData> data;
         std::stop_source stop;
         bool done{};
     };
@@ -430,29 +557,43 @@ private:
         return current != tiles_.end() && current->second.get() == &tile;
     }
 
-    static bool intersects(Bounds cell, Bounds tile) {
-        const double halo = (tile.east - tile.west) / meshIntervals;
-        tile = {tile.west - halo, tile.south - halo, tile.east + halo, tile.north + halo};
+    static Bounds tileWithHalo(ReliefTile id) {
+        const auto tile = reliefTileBounds(id);
+        const double halo = (tile.east - tile.west) / meshIntervals(id) * 2;
+        return {tile.west - halo, tile.south - halo, tile.east + halo, tile.north + halo};
+    }
+
+    static bool intersects(Bounds cell, ReliefTile id) {
+        const auto tile = tileWithHalo(id);
         const double shift = std::round((tile.center().x - cell.center().x) / worldWidth) * worldWidth;
         return tile.intersects({cell.west + shift, cell.south, cell.east + shift, cell.north});
     }
 
-    std::vector<ReliefRaster> inputs(const Tile& tile) const {
-        std::vector<ReliefRaster> result;
-        const auto bounds = reliefTileBounds(tile.id);
+    MeshInput inputs(const Tile& tile) const {
+        MeshInput result;
         std::vector<const EncPart*> detail;
         for (const auto& cell : enc_) {
-            if (cell->raster && intersects(cell->cell.bounds, bounds)) detail.push_back(cell.get());
+            if (cell->data && intersects(cell->cell.bounds, tile.id)) detail.push_back(cell.get());
         }
-        std::ranges::sort(detail, std::greater{}, [](const auto* cell) { return cell->cell.name; });
-        for (const auto* cell : detail) result.push_back(*cell->raster);
-        if (!tile.parts[1].path.empty()) result.push_back({tile.parts[1].path, 0, true});
-        if (!tile.parts[0].path.empty()) result.push_back({tile.parts[0].path, 0, false});
+        std::ranges::sort(detail, [](const auto* left, const auto* right) {
+            const auto a = detailRank(left->cell);
+            const auto b = detailRank(right->cell);
+            return a != b ? a < b : left->key < right->key;
+        });
+        for (const auto* cell : detail) {
+            result.enc.push_back({detailResolution(cell->cell), cell->data});
+            const auto& rasters = cell->data->rasters;
+            result.rasters.insert(result.rasters.end(), rasters.begin(), rasters.end());
+        }
+        if (!tile.parts[1].path.empty()) {
+            result.rasters.push_back({tile.parts[1].path, 0, true, ReliefRasterKind::landDem});
+        }
+        if (!tile.parts[0].path.empty()) result.rasters.push_back({tile.parts[0].path, 0, false});
         return result;
     }
 
-    static bool needsMesh(const Tile& tile, const std::vector<ReliefRaster>& rasters) {
-        return !std::ranges::equal(tile.prepared, rasters, {}, std::identity{}, &ReliefRaster::path);
+    static bool needsMesh(const Tile& tile, const MeshInput& input) {
+        return tile.prepared != input;
     }
 
     bool canPrepareMesh(const Tile& tile) const {
@@ -463,9 +604,8 @@ private:
         if (std::ranges::any_of(tile.parts, [](const auto& part) { return part.phase != Phase::done; })) {
             return false;
         }
-        const auto bounds = reliefTileBounds(tile.id);
         return std::ranges::none_of(enc_, [&](const auto& cell) {
-            return !cell->done && intersects(cell->cell.bounds, bounds);
+            return !cell->done && intersects(cell->cell.bounds, tile.id);
         });
     }
 
@@ -518,22 +658,24 @@ private:
             const bool available = source == Source::etopo || usgsCoverage(tile->id);
             const bool onScreen = tile->visible;
             const auto id = tile->id;
+            const auto requested = sourceTile(source, id);
             lock.unlock();
             fs::path path;
             bool exact = false;
             try {
                 if (checking) {
                     path = cachedRaw(cache_, source, id);
+                    if (path.empty() && requested != id) path = cachedRaw(cache_, source, requested);
                     exact = !path.empty();
-                    if (!exact && source == Source::etopo && onScreen) {
-                        auto parent = id;
+                    if (!exact && onScreen) {
+                        auto parent = requested;
                         while (parent.zoom > 1 && path.empty()) {
                             parent = {parent.zoom - 1, parent.x / 2, parent.y / 2};
                             path = cachedRaw(cache_, source, parent);
                         }
                     }
                 } else if (available && std::chrono::steady_clock::now() >= retryAfter) {
-                    path = fetchRaw(cache_, source, id, token);
+                    path = fetchRaw(cache_, source, requested, token);
                 }
             } catch (const std::exception& error) {
                 if (!token.stop_requested()) {
@@ -565,9 +707,10 @@ private:
     }
 
     std::shared_ptr<EncPart> nextEnc() {
-        if (encBusy_) return {};
+        // These sources are already on disk. Their visible relief work can
+        // run while the ENC downloader warms areas outside the current view.
         const auto found = std::ranges::find_if(enc_, [&](const auto& cell) {
-            return !cell->done && !preparingCells_.contains(cell->cell.name);
+            return !cell->done && !preparingCells_.contains(cell->key);
         });
         return found != enc_.end() ? *found : nullptr;
     }
@@ -587,11 +730,11 @@ private:
                 }
             } else if (auto cell = nextEnc()) {
                 cell->stop = std::stop_source{};
-                preparingCells_.insert(cell->cell.name);
+                preparingCells_.insert(cell->key);
                 try {
                     preparation_.post(PreparationPriority::visibleRelief, [this, cell] { prepareEnc(cell); });
                 } catch (...) {
-                    preparingCells_.erase(cell->cell.name);
+                    preparingCells_.erase(cell->key);
                     throw;
                 }
             } else {
@@ -609,20 +752,68 @@ private:
 
     void prepareEnc(const std::shared_ptr<EncPart>& cell) {
         const auto token = cell->stop.get_token();
-        std::optional<ReliefRaster> raster;
+        std::optional<EncReliefData> data;
         try {
-            if (!token.stop_requested()) raster = prepareEncRelief(cache_, cell->cell.name, token);
+            if (!token.stop_requested()) {
+                const auto& source = cell->cell.source;
+                data = source.path.empty() ? prepareEncRelief(cache_, cell->cell.name, token)
+                                           : prepareEncRelief(cache_, cell->cell.name, source, token);
+            }
         } catch (const std::exception& error) {
             if (!token.stop_requested()) std::cerr << "ENC relief " << cell->cell.name << ": " << error.what() << '\n';
         }
         const std::lock_guard lock(mutex_);
         if (!cancelled_ && !token.stop_requested() && std::ranges::find(enc_, cell) != enc_.end()) {
-            cell->raster = std::move(raster);
+            if (data) cell->data = std::make_shared<const EncReliefData>(std::move(*data));
             cell->done = true;
             if (ready()) publish();
         }
-        preparingCells_.erase(cell->cell.name);
+        preparingCells_.erase(cell->key);
         preparationFinished();
+    }
+
+    static ReliefMesh buildMesh(ReliefTile tile, const MeshInput& input, std::stop_token stop) {
+        const auto limit = tileWithHalo(tile);
+        const auto centerX = limit.center().x;
+        const auto rebase = [centerX](Point point) {
+            point.x = centerX + std::remainder(point.x - centerX, worldWidth);
+            return point;
+        };
+        std::vector<ReliefControl> controls;
+        std::vector<ReliefContourSegment> shorelines;
+        std::vector<ChartCoverage> coverage;
+        std::vector<ReliefLandMask> landMasks;
+        std::size_t finerCount = 0;
+        std::size_t rasterOffset = 0;
+        for (std::size_t cell = 0; cell < input.enc.size(); ++cell) {
+            if (stop.stop_requested()) return {};
+            const auto& [resolution, data] = input.enc[cell];
+            if (cell == 0 || resolution != input.enc[cell - 1].resolution) finerCount = coverage.size();
+            const auto finer = std::span(coverage).first(finerCount);
+            if (!data->landWkb.empty()) landMasks.push_back({data->landWkb, rasterOffset});
+            rasterOffset += data->rasters.size();
+            for (auto point : data->controls) {
+                point.position = rebase(point.position);
+                const auto p = point.position;
+                if (p.x >= limit.west && p.x <= limit.east && p.y >= limit.south && p.y <= limit.north &&
+                    std::ranges::none_of(finer, [&](const auto& mask) { return mask.covers(p); })) {
+                    controls.push_back(point);
+                }
+            }
+            for (auto segment : data->shorelines) {
+                const double dx = std::remainder(segment.end.x - segment.start.x, worldWidth);
+                segment.start = rebase(segment.start);
+                segment.end.x = segment.start.x + dx;
+                if (limit.intersects(segmentBounds(segment))) appendUncovered(segment, finer, shorelines);
+            }
+            if (resolution != input.enc.back().resolution) {
+                auto mask = chartCoverage(data->coverageWkb, limit);
+                if (!mask) mask = chartCoverage(data->landWkb, limit);
+                if (mask) coverage.push_back(std::move(*mask));
+            }
+        }
+        return prepareReliefMesh(reliefTileBounds(tile), input.rasters, meshIntervals(tile), stop,
+                                 controls, shorelines, landMasks);
     }
 
     void prepareMesh(Tile& tile) {
@@ -631,14 +822,16 @@ private:
         if (!cancelled_ && !token.stop_requested() && active(tile) && tile.visible && canPrepareMesh(tile)) {
             // Collect the newest inputs as the task starts. A fast-arriving
             // second raster can refine the mesh without building it twice.
-            const auto rasters = inputs(tile);
+            auto input = inputs(tile);
             lock.unlock();
             std::shared_ptr<const ReliefMesh> mesh;
             std::string error;
             try {
-                if (!rasters.empty()) {
-                    auto result = prepareReliefMesh(reliefTileBounds(tile.id), rasters, meshIntervals, token);
-                    if (!result.indices.empty()) mesh = std::make_shared<ReliefMesh>(std::move(result));
+                if (!input.rasters.empty() || !input.enc.empty()) {
+                    auto result = buildMesh(tile.id, input, token);
+                    if (!result.indices.empty() || !result.shorelines.empty()) {
+                        mesh = std::make_shared<ReliefMesh>(std::move(result));
+                    }
                 }
             } catch (const std::exception& failure) {
                 error = failure.what();
@@ -651,11 +844,9 @@ private:
                 }
                 // Show the first complete mesh while any newer inputs wait.
                 // Keep an existing mesh until a replacement uses those inputs.
-                const bool latest = std::ranges::equal(rasters, inputs(tile), {},
-                                                      &ReliefRaster::path, &ReliefRaster::path);
+                const bool latest = input == inputs(tile);
                 if (latest || (mesh && !tile.mesh)) {
-                    tile.prepared.clear();
-                    std::ranges::transform(rasters, std::back_inserter(tile.prepared), &ReliefRaster::path);
+                    tile.prepared = std::move(input);
                     tile.mesh = std::move(mesh);
                     publish();
                 }
@@ -682,7 +873,7 @@ private:
     std::vector<std::shared_ptr<Tile>> ordered_;
     std::vector<std::shared_ptr<EncPart>> enc_;
     std::set<ReliefTile> preparingTiles_;
-    std::set<std::string> preparingCells_;
+    std::set<EncReliefKey> preparingCells_;
     std::optional<ReliefUpdate> update_;
     std::array<std::jthread, sources.size()> downloaders_;
 };

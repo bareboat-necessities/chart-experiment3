@@ -329,6 +329,7 @@ struct ReliefTransform {
     float heightLimit;
     float landExaggeration;
     float depthExaggeration;
+    float shorelineDepthBias;
 };
 
 struct ReliefGeometry {
@@ -342,11 +343,11 @@ struct VisibleRelief {
     double shift;
 };
 
-enum class DrawPass { chart, raster, relief };
+enum class DrawPass { chart, raster, relief, reliefLine };
 
 static_assert(sizeof(ChartTransform) == 52);
 static_assert(sizeof(RasterTransform) == 32);
-static_assert(sizeof(ReliefTransform) == 60);
+static_assert(sizeof(ReliefTransform) == 64);
 static_assert(sizeof(ReliefVertex) == 24);
 
 double dot(Point a, Point b) {
@@ -359,6 +360,15 @@ double reliefHeight(double elevation, double groundToMercator, double limit) {
     const auto linearLimit = limit * 0.5;
     const auto excess = std::max(std::abs(raw) - linearLimit, 0.0);
     return std::copysign(std::min(std::abs(raw), linearLimit) - linearLimit * std::expm1(-excess / linearLimit), raw);
+}
+
+bool hasReliefSurface(const ReliefMesh& mesh) {
+    return !mesh.vertices.empty() && !mesh.indices.empty();
+}
+
+VkDeviceSize shorelineBufferOffset(const ReliefMesh& mesh) {
+    return hasReliefSurface(mesh) ? mesh.vertices.size() * sizeof(ReliefVertex) +
+        mesh.indices.size() * sizeof(std::uint32_t) : 0;
 }
 
 Bounds annotationBounds(const VisibleTile& draw, View view, ViewBasis basis) {
@@ -477,6 +487,7 @@ private:
     VkPipeline rasterPipeline_{};
     VkPipelineLayout reliefLayout_{};
     VkPipeline reliefPipeline_{};
+    VkPipeline reliefLinePipeline_{};
     VkFormat depthFormat_{VK_FORMAT_UNDEFINED};
     bool reliefEnabled_{};
     std::vector<std::unique_ptr<ReliefGeometry>> reliefGeometry_;
@@ -518,6 +529,7 @@ Renderer::Impl::~Impl() {
         vkDestroyPipeline(device_, pipeline_, nullptr);
         vkDestroyPipeline(device_, rasterPipeline_, nullptr);
         vkDestroyPipeline(device_, reliefPipeline_, nullptr);
+        vkDestroyPipeline(device_, reliefLinePipeline_, nullptr);
         vkDestroyRenderPass(device_, renderPass_, nullptr);
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
         vkDestroyPipelineLayout(device_, rasterLayout_, nullptr);
@@ -813,10 +825,12 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     vkDestroyPipeline(device_, pipeline_, nullptr);
     vkDestroyPipeline(device_, rasterPipeline_, nullptr);
     vkDestroyPipeline(device_, reliefPipeline_, nullptr);
+    vkDestroyPipeline(device_, reliefLinePipeline_, nullptr);
     vkDestroyRenderPass(device_, renderPass_, nullptr);
     pipeline_ = {};
     rasterPipeline_ = {};
     reliefPipeline_ = {};
+    reliefLinePipeline_ = {};
     renderPass_ = {};
 
     VkAttachmentDescription colorAttachment{};
@@ -881,13 +895,15 @@ void Renderer::Impl::createPipeline(VkFormat format) {
     }
     if (hasDepth) {
         createDrawPipeline(format, DrawPass::relief, reliefPipeline_);
+        createDrawPipeline(format, DrawPass::reliefLine, reliefLinePipeline_);
     }
 }
 
 void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeline& output) const {
     using Words = std::span<const std::uint32_t>;
     const bool rasterOverlay = pass == DrawPass::raster;
-    const bool relief = pass == DrawPass::relief;
+    const bool reliefLine = pass == DrawPass::reliefLine;
+    const bool relief = pass == DrawPass::relief || reliefLine;
     const Shader vertex(device_, relief ? Words(relief_vert_spv)
                                         : rasterOverlay ? Words(raster_vert_spv) : Words(chart_vert_spv));
     const Shader fragment(device_, relief ? Words(relief_frag_spv)
@@ -930,7 +946,8 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
     }
     auto assembly = vkInfo<VkPipelineInputAssemblyStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
-    assembly.topology = rasterOverlay ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    assembly.topology = rasterOverlay ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+        : reliefLine ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     auto viewport = vkInfo<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
     viewport.viewportCount = 1;
     viewport.scissorCount = 1;
@@ -943,8 +960,8 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
     multisample.rasterizationSamples = samples_;
     auto depth = vkInfo<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
     depth.depthTestEnable = relief;
-    depth.depthWriteEnable = relief;
-    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+    depth.depthWriteEnable = relief && !reliefLine;
+    depth.depthCompareOp = reliefLine ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.blendEnable = VK_TRUE;
     attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -1339,7 +1356,7 @@ void Renderer::Impl::setRelief(std::vector<std::shared_ptr<const ReliefMesh>> me
     std::vector<std::unique_ptr<ReliefGeometry>> next;
     next.reserve(meshes.size());
     for (auto& mesh : meshes) {
-        if (!mesh || !mesh->bounds.valid() || mesh->vertices.empty() || mesh->indices.empty()) continue;
+        if (!mesh || !mesh->bounds.valid() || (!hasReliefSurface(*mesh) && mesh->shorelines.empty())) continue;
         const auto existing = std::ranges::find_if(reliefGeometry_, [&](const auto& geometry) {
             return geometry && geometry->mesh == mesh;
         });
@@ -1390,11 +1407,17 @@ void Renderer::Impl::prepareRelief(View view, int width, int height) {
                 (forwardCenter + halfForward) * cosine + maximumHeight * sine < -halfHeight) continue;
 
             if (!item->buffer.buffer) {
-                const auto vertices = mesh.vertices.size() * sizeof(ReliefVertex);
-                const auto indices = mesh.indices.size() * sizeof(std::uint32_t);
-                createBuffer(item->buffer, vertices + indices, BufferPurpose::relief);
-                std::memcpy(item->buffer.mapped, mesh.vertices.data(), vertices);
-                std::memcpy(item->buffer.mapped + vertices, mesh.indices.data(), indices);
+                const auto offset = shorelineBufferOffset(mesh);
+                const auto shorelines = mesh.shorelines.size() * sizeof(ReliefVertex);
+                createBuffer(item->buffer, offset + shorelines, BufferPurpose::relief);
+                if (offset) {
+                    const auto vertices = mesh.vertices.size() * sizeof(ReliefVertex);
+                    std::memcpy(item->buffer.mapped, mesh.vertices.data(), vertices);
+                    std::memcpy(item->buffer.mapped + vertices, mesh.indices.data(), offset - vertices);
+                }
+                if (shorelines) {
+                    std::memcpy(item->buffer.mapped + offset, mesh.shorelines.data(), shorelines);
+                }
             }
             const double near = (forwardCenter - halfForward) * sine - maximumHeight * cosine;
             const double far = (forwardCenter + halfForward) * sine - minimumHeight * cosine;
@@ -1408,7 +1431,6 @@ void Renderer::Impl::prepareRelief(View view, int width, int height) {
 std::size_t Renderer::Impl::recordRelief(VkCommandBuffer commands, View view, ViewBasis basis,
                                         int width, int height) const {
     if (visibleRelief_.empty()) return 0;
-    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, reliefPipeline_);
     const auto radians = view.tilt * std::numbers::pi / 180.0;
     const auto right = static_cast<float>(basis.horizontal.x);
     const auto forward = static_cast<float>(basis.horizontal.y);
@@ -1418,20 +1440,47 @@ std::size_t Renderer::Impl::recordRelief(VkCommandBuffer commands, View view, Vi
          static_cast<float>(-2.0 / (height * view.metersPerPixel))},
         static_cast<float>(std::cos(radians)), static_cast<float>(std::sin(radians)),
         static_cast<float>(0.49 / depthHalfSpan_), static_cast<float>(reliefGroundScale_),
-        static_cast<float>(reliefHeightLimit_), landExaggeration, depthExaggeration};
+        static_cast<float>(reliefHeightLimit_), landExaggeration, depthExaggeration, 0};
+    // A one-pixel line can be sampled slightly above or below its center. Convert
+    // a pixel's vertical span at sea level to depth to keep coplanar lines visible.
+    const auto shorelineDepthBias = 0.00004F + transform.depthScale *
+        static_cast<float>(view.metersPerPixel * std::tan(radians));
+    const auto pushTransform = [&](VisibleRelief draw, bool shoreline) {
+        const auto& mesh = *draw.geometry->mesh;
+        transform.origin = {static_cast<float>(mesh.origin.x + draw.shift - view.center.x),
+                            static_cast<float>(mesh.origin.y - view.center.y)};
+        transform.shorelineDepthBias = shoreline ? shorelineDepthBias : 0.0F;
+        vkCmdPushConstants(commands, reliefLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
+    };
     constexpr VkDeviceSize bufferOffset{};
+    std::size_t terrainDraws{};
     for (auto draw : visibleRelief_) {
         const auto& geometry = *draw.geometry;
         const auto& mesh = *geometry.mesh;
-        transform.origin = {static_cast<float>(mesh.origin.x + draw.shift - view.center.x),
-                            static_cast<float>(mesh.origin.y - view.center.y)};
+        if (!hasReliefSurface(mesh)) continue;
+        if (terrainDraws == 0) vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, reliefPipeline_);
+        pushTransform(draw, false);
         vkCmdBindVertexBuffers(commands, 0, 1, &geometry.buffer.buffer, &bufferOffset);
         vkCmdBindIndexBuffer(commands, geometry.buffer.buffer, mesh.vertices.size() * sizeof(ReliefVertex),
                              VK_INDEX_TYPE_UINT32);
-        vkCmdPushConstants(commands, reliefLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
         vkCmdDrawIndexed(commands, static_cast<std::uint32_t>(mesh.indices.size()), 1, 0, 0, 0);
+        ++terrainDraws;
     }
-    return visibleRelief_.size();
+
+    // Give all terrain tiles a chance to occlude the charted shoreline before drawing it.
+    std::size_t shorelineDraws{};
+    for (auto draw : visibleRelief_) {
+        const auto& geometry = *draw.geometry;
+        const auto& mesh = *geometry.mesh;
+        if (mesh.shorelines.empty()) continue;
+        if (shorelineDraws == 0) vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, reliefLinePipeline_);
+        pushTransform(draw, true);
+        const auto offset = shorelineBufferOffset(mesh);
+        vkCmdBindVertexBuffers(commands, 0, 1, &geometry.buffer.buffer, &offset);
+        vkCmdDraw(commands, static_cast<std::uint32_t>(mesh.shorelines.size()), 1, 0, 0);
+        ++shorelineDraws;
+    }
+    return terrainDraws + shorelineDraws;
 }
 
 void Renderer::Impl::selectTiles(View view, int width, int height) {

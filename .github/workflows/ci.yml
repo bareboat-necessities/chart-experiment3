@@ -86,6 +86,7 @@ jobs:
           env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
             --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/cold.log"
           grep -Fq 'Preprocessing US5BOSCD.000' "$work_dir/cold.log"
+          timeout 60s build/relief-tests --check-enc "$cache"
           env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
             --offline --symbols traditional --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/warm.log"
           grep -Fq 'Ready' "$work_dir/warm.log"

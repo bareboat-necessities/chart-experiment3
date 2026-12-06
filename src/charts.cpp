@@ -321,7 +321,8 @@ std::optional<Chart> cachedChart(const fs::path& file) {
 
 std::vector<fs::path> localCellUpdates(const fs::path& base) {
     std::vector<fs::path> inputs;
-    for (const auto& item : fs::directory_iterator(base.parent_path())) {
+    const auto parent = base.has_parent_path() ? base.parent_path() : fs::path{"."};
+    for (const auto& item : fs::directory_iterator(parent)) {
         const auto extension = item.path().extension().string();
         if (item.path().stem() == base.stem() && extension.size() == 4 &&
             extension.find_first_not_of("0123456789", 1) == std::string::npos &&
@@ -523,8 +524,9 @@ std::optional<Chart> loadNoaa(const ChartSources& sources, const ChartCompiler& 
         throw std::runtime_error("No downloaded NOAA cell available offline for " + cell);
     }
 
-    auto prepare = [&](const fs::path& zip) -> std::optional<Chart> {
-        const auto key = fingerprint({zip}, stop);
+    const auto& zip = staged ? staged->archive : saved;
+    const auto key = fingerprint({zip}, stop);
+    auto prepare = [&]() -> std::optional<Chart> {
         const auto mesh = meshes / ("noaa-" + cell + '-' + key + ".mesh");
         if (!sources.refresh) {
             if (warmOnly && fs::is_regular_file(mesh)) return std::nullopt;
@@ -544,9 +546,10 @@ std::optional<Chart> loadNoaa(const ChartSources& sources, const ChartCompiler& 
         writeCache(mesh, result);
         return result;
     };
-    auto result = prepare(staged ? staged->archive : saved);
+    auto result = prepare();
     checkStop(stop);
     if (staged) fs::rename(staged->archive, saved);
+    if (result) result->encSource = {saved, std::nullopt, key};
     return result;
 }
 
@@ -555,6 +558,7 @@ Chart loadLocalCell(const fs::path& source, const ChartCompiler& compiler, std::
     const auto mesh = compiler.meshes() / ("cell-" + key + ".mesh");
     const CacheLock lock(mesh.string() + ".lock", stop);
     if (auto cached = compiler.read(mesh)) {
+        cached->encSource = {source, std::nullopt, key};
         return std::move(*cached);
     }
     auto result = compiler.compile(source, stop);
@@ -562,6 +566,7 @@ Chart loadLocalCell(const fs::path& source, const ChartCompiler& compiler, std::
         throw std::runtime_error("ENC cell changed during preprocessing: " + source.string());
     }
     writeCache(mesh, result);
+    result.encSource = {source, std::nullopt, key};
     return result;
 }
 
@@ -581,6 +586,7 @@ std::vector<Chart> loadLocalArchive(const fs::path& source, const ChartCompiler&
             if (!cached) {
                 break;
             }
+            cached->encSource = {source, index - 1, key};
             result.push_back(std::move(*cached));
         }
         if (result.size() == count) {
@@ -599,6 +605,7 @@ std::vector<Chart> loadLocalArchive(const fs::path& source, const ChartCompiler&
         batch.post(index, PreparationPriority::visibleChart, [&, index] {
             auto entry = compiler.compile(paths[index], stop);
             writeCache(assembled / (std::to_string(index + 1) + ".mesh"), entry);
+            entry.encSource = {source, index, key};
             return PreparationResult{.chart = std::move(entry)};
         });
         return true;
@@ -659,6 +666,17 @@ void discoverLocal(const fs::path& input, std::set<fs::path>& local, std::stop_t
 }
 
 } // namespace
+
+std::vector<fs::path> encSourceFiles(const EncSource& source) {
+    if (source.path.empty()) return {};
+    if (source.path.extension() == ".000") return localCellUpdates(source.path);
+    return {source.path};
+}
+
+std::string encSourcesFingerprint(const std::vector<fs::path>& paths, std::stop_token stop,
+                                  std::string_view context) {
+    return fingerprint(paths, stop, context);
+}
 
 fs::path defaultCacheDirectory() {
     const char* xdg = std::getenv("XDG_CACHE_HOME");

@@ -7,9 +7,23 @@
 
 namespace chart {
 
-// Prepare a small harbor/berthing cell from the local NOAA ZIP. Values are
-// signed heights relative to the cell's chart datum, with no data on land.
-std::optional<ReliefRaster> prepareEncRelief(const std::filesystem::path& cacheDirectory,
-                                             std::string_view cell, std::stop_token stop = {});
+struct EncReliefData {
+    std::vector<ReliefRaster> rasters;
+    std::vector<ReliefControl> controls;
+    std::vector<ReliefContourSegment> shorelines;
+    // Polygonal M_COVR coverage with no-data polygons subtracted, in the
+    // same local copy of Web Mercator as the charted observations.
+    std::vector<unsigned char> coverageWkb;
+    // LNDARE polygons define the land footprint, independently of elevation.
+    std::vector<unsigned char> landWkb;
+};
+
+// The charted terrain rasters supply interpolated detail. Observations and
+// contour segments also remain available at their original chart positions.
+std::optional<EncReliefData> prepareEncRelief(const std::filesystem::path& cacheDirectory,
+                                              std::string_view cell, const EncSource& source,
+                                              std::stop_token stop = {});
+std::optional<EncReliefData> prepareEncRelief(const std::filesystem::path& cacheDirectory,
+                                              std::string_view cell, std::stop_token stop = {});
 
 } // namespace chart

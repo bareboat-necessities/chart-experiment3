@@ -4,6 +4,7 @@ layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
 layout(location = 0) out vec3 reliefNormal;
 layout(location = 1) out float elevation;
+layout(location = 2) flat out uint shoreline;
 
 layout(push_constant) uniform Transform {
     vec2 origin;
@@ -17,6 +18,7 @@ layout(push_constant) uniform Transform {
     float heightLimit;
     float landExaggeration;
     float depthExaggeration;
+    float shorelineDepthBias;
 } frame;
 
 void main() {
@@ -35,7 +37,10 @@ void main() {
     float forward = dot(relative, frame.forward);
     vec2 projected = vec2(dot(relative, frame.right), forward * frame.cosine + height * frame.sine);
     float cameraDepth = forward * frame.sine - height * frame.cosine;
-    gl_Position = vec4(projected * frame.worldToClip, 0.5 + cameraDepth * frame.depthScale, 1.0);
+    float depth = 0.5 + cameraDepth * frame.depthScale;
+    // Clip-space depth can reach the near plane after biasing a shoreline.
+    gl_Position = vec4(projected * frame.worldToClip, max(0.0, depth - frame.shorelineDepthBias), 1.0);
     reliefNormal = vec3(normal.xy, normal.z / heightScale);
     elevation = position.z;
+    shoreline = frame.shorelineDepthBias > 0.0 ? 1u : 0u;
 }
