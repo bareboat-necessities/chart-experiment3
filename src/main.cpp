@@ -6,6 +6,7 @@
 #include "noaa_raster.hpp"
 #include "noaa_view_loader.hpp"
 #include "png_snapshot.hpp"
+#include "relief_loader.hpp"
 #include "renderer.hpp"
 
 #include <portrayal_dates.hpp>
@@ -76,7 +77,8 @@ constexpr std::string_view usage =
     "Drag to pan, scroll or pinch to zoom, Home to fit, F11 for fullscreen and Esc to exit.\n"
     "Q/E rotate, W/S tilt, and R returns to a level north-up view.\n"
     "Right-drag or drag three fingers horizontally to rotate and vertically to tilt.\n"
-    "--rotation sets clockwise rotation. --tilt sets the angle from overhead (0 to 60 degrees).\n"
+    "--rotation sets clockwise rotation. --tilt sets the angle from overhead (0 to 80 degrees).\n"
+    "Above 60 degrees, Vulkan draws shaded land and sea-floor relief when elevation data is available.\n"
     "\nNative portrayal options\n"
     "  --palette day|dusk|night\n"
     "  --safety-depth M --safety-contour M --shallow-contour M --deep-contour M\n"
@@ -92,7 +94,7 @@ constexpr std::string_view usage =
     "  --msaa 1|2|4              Maximum antialiasing sample count (default 4)\n"
     "  --gpu-cache-mib MIB       GPU geometry cache target (default 128)\n"
     "  --download-jobs COUNT     Concurrent NOAA downloads (1–8, default 4)\n"
-    "  --prefetch-nm RADIUS      Nearby download radius (0–500, default 200)\n";
+    "  --prefetch-nm RADIUS      Nearby ENC and relief download radius (0–500, default 200)\n";
 
 int integer(std::string_view input, std::string_view option, int minimum, int maximum) {
     int result{};
@@ -205,7 +207,7 @@ Options parse(int argc, char** argv) {
         } else if (argument == "--tilt") {
             const auto tilt = angle(next(), argument);
             if (tilt < 0 || tilt > chart::maximumViewTilt) {
-                throw std::invalid_argument("--tilt requires an angle from 0 to 60 degrees");
+                throw std::invalid_argument("--tilt requires an angle from 0 to 80 degrees");
             }
             options.tilt = tilt;
         } else if (argument == "--portrayal") {
@@ -738,6 +740,20 @@ void show(const Options& options) {
         startupSources.areaUsageBand = chart::noaaViewport(interaction.view(), windowSize(window.get())).maxUsageBand;
     }
     chart::BackgroundLoader loader(std::move(startupSources), followViewport, !saved);
+    std::optional<chart::ReliefLoader> relief;
+    const auto startReliefLoader = [&] {
+        const auto type = SDL_RegisterEvents(1);
+        if (type == static_cast<Uint32>(-1)) {
+            throw std::runtime_error("Could not register elevation data events");
+        }
+        relief.emplace(options.sources.cacheDirectory, options.sources.offline, batchMode, options.sources.prefetchNm,
+                       [type] {
+                           SDL_Event event{};
+                           event.type = type;
+                           SDL_PushEvent(&event);
+                       });
+    };
+    if (!batchMode || chart::usesRelief(interaction.view())) startReliefLoader();
     std::optional<chart::NoaaViewLoader> noaa;
     if (options.portrayal == Portrayal::noaa) {
         const auto event = SDL_RegisterEvents(1);
@@ -756,6 +772,9 @@ void show(const Options& options) {
     bool rasterPending = false;
     bool official = false;
     bool reportedRasterError = false;
+    bool reliefReady = false;
+    bool reliefWasActive = false;
+    std::vector<std::shared_ptr<const chart::ReliefMesh>> reliefMeshes;
     ChartStats stats;
     chart::LoadProgress progress;
     std::string error;
@@ -817,7 +836,7 @@ void show(const Options& options) {
         // The worker wakes this loop when a chart or progress update is ready.
         const bool visible = (SDL_GetWindowFlags(window.get()) & SDL_WINDOW_MINIMIZED) == 0;
         if (!dirty || !visible) {
-            if (!finished || rasterPending) {
+            if (!finished || rasterPending || (batchMode && relief && !reliefReady)) {
                 if (SDL_WaitEventTimeout(&event, 250)) {
                     handle(event);
                 }
@@ -880,15 +899,50 @@ void show(const Options& options) {
             continue;
         }
         const chart::View view = interaction.view();
+        const auto logical = windowSize(window.get());
+        const bool reliefActive = chart::usesRelief(view);
+        if (reliefActive && !relief) startReliefLoader();
         if (followViewport && initialReady) {
-            loader.requestViewport(chart::noaaViewport(view, windowSize(window.get())));
+            loader.requestViewport(chart::noaaViewport(view, logical));
         }
-        if (noaa && (requestedView || !charts.empty())) {
+        if (relief && initialReady) {
+            bool meshesChanged = reliefActive != reliefWasActive;
+            std::vector<chart::EncReliefCell> encRelief;
+            if (reliefActive) {
+                for (const auto& entry : charts) {
+                    if (entry.usageBand >= 5) encRelief.push_back({entry.name, entry.bounds});
+                }
+            }
+            if (relief->requestViewport(view, logical, loader.busy(), true, encRelief)) {
+                reliefReady = false;
+            }
+            if (auto update = relief->take()) {
+                std::vector<std::shared_ptr<const chart::ReliefMesh>> meshes;
+                meshes.reserve(update->meshes.size());
+                for (auto& entry : update->meshes) meshes.push_back(std::move(entry.second));
+                meshesChanged |= reliefMeshes != meshes;
+                reliefMeshes = std::move(meshes);
+                reliefReady = update->ready;
+                dirty |= reliefActive;
+            }
+            if (meshesChanged && reliefActive) {
+                renderer.setRelief(reliefMeshes);
+            } else if (!reliefActive && reliefWasActive) {
+                renderer.setRelief({});
+            }
+            reliefWasActive = reliefActive;
+        }
+        if (noaa && reliefActive) {
+            noaa->suspend();
+            if (official) renderer.clearRaster();
+            rasterPending = false;
+            official = false;
+        } else if (noaa && (requestedView || !charts.empty())) {
             int drawableWidth{}, drawableHeight{};
             SDL_Vulkan_GetDrawableSize(window.get(), &drawableWidth, &drawableHeight);
             if (drawableWidth > 0 && drawableHeight > 0) {
                 const auto [visibleBounds, imageWidth, imageHeight] =
-                    rasterViewport(view, windowSize(window.get()), drawableWidth, drawableHeight);
+                    rasterViewport(view, logical, drawableWidth, drawableHeight);
                 if (noaa->request(visibleBounds, imageWidth, imageHeight)) {
                     rasterPending = true;
                 }
@@ -931,6 +985,11 @@ void show(const Options& options) {
         } else if (official) {
             label << " | NOAA S-52";
         }
+        if (reliefActive) {
+            if (!reliefMeshes.empty()) label << " | Shaded relief";
+            else if (reliefReady) label << " | Relief unavailable";
+            else label << " | Loading relief";
+        }
         if (!finished) {
             label << " | " << (progress.label.empty() ? "Preparing charts" : progress.label);
             if (progress.total != 0) {
@@ -943,10 +1002,10 @@ void show(const Options& options) {
             title = label.str();
             SDL_SetWindowTitle(window.get(), title.c_str());
         }
-        const bool batchFrame = finished && !rasterPending && batchMode;
+        const bool batchFrame = finished && !rasterPending && batchMode && (!reliefActive || reliefReady);
         const bool capturing = batchFrame && presented + 1 == targetFrames && !options.snapshot.empty();
         if (capturing) {
-            if (options.portrayal == Portrayal::noaa && !official) {
+            if (options.portrayal == Portrayal::noaa && !reliefActive && !official) {
                 throw std::runtime_error("Official NOAA portrayal is unavailable for the requested snapshot");
             }
             renderer.requestSnapshot();
@@ -982,6 +1041,7 @@ void show(const Options& options) {
     }
     SDL_HideWindow(window.get());
     loader.cancel();
+    if (relief) relief->cancel();
     if (noaa) noaa->cancel();
     rememberView();
     if (!options.snapshot.empty()) {
@@ -992,29 +1052,44 @@ void show(const Options& options) {
 void prepare(const Options& options) {
     ChartStats stats;
     std::vector<chart::Bounds> bounds;
+    std::vector<chart::EncReliefCell> encRelief;
+    const bool steep = options.tilt.value_or(0) > chart::reliefTiltThreshold;
     auto sources = options.sources;
     if (!hasSources(sources)) sources.noaaCells.push_back(defaultCell(sources, false));
     chart::streamCharts(sources, [&](chart::Chart entry) {
         stats.add(entry);
         bounds.push_back(entry.bounds);
+        if (steep && entry.usageBand >= 5) encRelief.push_back({entry.name, entry.bounds});
     });
     if (stats.cells == 0) {
         throw std::runtime_error("No ENC charts were loaded");
     }
     stats.print();
-    if (options.portrayal == Portrayal::noaa) {
+    if (options.portrayal == Portrayal::noaa || steep) {
         Navigation navigation;
         const Point size{static_cast<double>(options.width), static_cast<double>(options.height)};
         const auto& requestedView = options.view ? options.view : options.sources.area;
         const auto initial = requestedView ? initialBounds(requestedView) : chart::combinedBounds(bounds);
         navigation.fit(initial, size, options.view ? 1.0 : 0.88,
                        options.rotation.value_or(0), options.tilt.value_or(0));
-        const auto [extent, width, height] = rasterViewport(navigation.view(), size, options.width, options.height);
-        if (!chart::loadNoaaRaster(extent, width, height, options.sources.cacheDirectory, options.sources.offline,
-                                  options.sources.refresh)) {
-            throw std::runtime_error("Official NOAA portrayal is unavailable for the initial view");
+        const auto view = navigation.view();
+        if (steep) {
+            chart::ReliefLoader relief(options.sources.cacheDirectory, options.sources.offline, true, 0);
+            relief.requestViewport(view, size, false, true, encRelief);
+            relief.wait();
+            if (auto update = relief.take(); update && !update->meshes.empty()) {
+                std::cout << "Prepared " << update->meshes.size() << " relief tile(s)\n";
+            } else {
+                std::cerr << "Relief unavailable for the initial view\n";
+            }
+        } else {
+            const auto [extent, width, height] = rasterViewport(view, size, options.width, options.height);
+            if (!chart::loadNoaaRaster(extent, width, height, options.sources.cacheDirectory, options.sources.offline,
+                                      options.sources.refresh)) {
+                throw std::runtime_error("Official NOAA portrayal is unavailable for the initial view");
+            }
+            std::cout << "Prepared official NOAA ENC Viewer portrayal\n";
         }
-        std::cout << "Prepared official NOAA ENC Viewer portrayal\n";
     }
 }
 

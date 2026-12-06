@@ -30,7 +30,7 @@ ctest --test-dir build --output-on-failure
 
 The default cell is `US5NYCBG` in New York Lower Bay. Run the plotter from an X11 or Wayland desktop. On a Raspberry Pi, `vulkaninfo --summary` should show the Broadcom V3DV driver. On a PC, use the Vulkan driver for your GPU. See [Mesa’s Raspberry Pi driver documentation](https://docs.mesa3d.org/drivers/v3d.html).
 
-CMake fetches the pinned Experiment 2 source at configure time. For an offline build, use an existing checkout at the revision named in CMakeLists.txt and pass `-DFETCHCONTENT_SOURCE_DIR_EXPERIMENT2=/path/to/chart-experiment2`.
+CMake fetches the pinned Experiment 1 and Experiment 2 sources at configure time. For an offline build, check out the two revisions named in CMakeLists.txt and pass `-DFETCHCONTENT_SOURCE_DIR_EXPERIMENT1=/path/to/chart-experiment1` and `-DFETCHCONTENT_SOURCE_DIR_EXPERIMENT2=/path/to/chart-experiment2`.
 
 To install the plotter locally, run `cmake --install build --prefix "$HOME/.local"`. Its shaders are compiled into the executable.
 
@@ -85,7 +85,18 @@ While navigating NOAA charts, the viewer loads ENC cells for the current view an
 
 Launch without `--area`, `--cell`, `--view`, or a local input to restore the last native NOAA view, including zoom, rotation, and tilt. `--offline` reopens its cached cells and prepared meshes. Supplied chart locations override the saved view. Local-only imports and batch snapshots use the supplied inputs.
 
-Use `--rotation DEGREES` for the initial clockwise chart angle and `--tilt DEGREES` for the initial tilt from overhead (0–60°). For example, `chartplotter --cell US5BOSCD --rotation 35 --tilt 40` opens an angled Boston Harbor view.
+Use `--rotation DEGREES` for the initial clockwise chart angle and `--tilt DEGREES` for the initial tilt from overhead (0–80°).
+
+## Shaded terrain and sea floor
+
+Tilt past 60° to see three-dimensional shaded relief. The Vulkan view uses Experiment 1’s terrain lighting, raster sampler, and sea-floor mesh builder. NOAA ETOPO 2022 provides land and sea-floor heights. USGS 3DEP adds finer land elevations where available, and cached NOAA harbor and berthing cells can refine the sea floor with ENC depths. The relief can combine elevations from different vertical datums. Charted soundings, hazards, and navigation marks still use the ENC data. [NOAA ETOPO 2022](https://www.ncei.noaa.gov/products/etopo-global-relief-model) · [USGS 3DEP](https://www.usgs.gov/3d-elevation-program)
+
+The relief queue downloads tiles for the visible view first, then nearby tiles by distance within `--prefetch-nm`. ENC loading and prefetch take priority. Each relief host has one active transfer at a time. Downloaded elevation grids and prepared ENC bathymetry are cached for offline use. The native ENC chart remains visible while relief data loads. The optional NOAA raster portrayal applies through 60°.
+
+```sh
+chartplotter --cell US5BOSCD --rotation 35 --tilt 75
+chartplotter --cell US5BOSCD --rotation 35 --tilt 75 --prepare-only
+```
 
 ## Chart portrayal
 
@@ -123,7 +134,7 @@ For a Raspberry Pi, start with the cells that cover your area. State and distric
 | `--msaa 1\|2\|4` | Limit Vulkan multisampling. Defaults to 4 where supported. Setting 1 uses less attachment memory and keeps atlas glyph filtering active. |
 | `--gpu-cache-mib MIB` | Target size of the Vulkan geometry cache. Defaults to 128 MiB. Geometry needed by the current view or in-flight frames can exceed the target. |
 | `--download-jobs COUNT` | Concurrent downloads for missing NOAA cells, from 1 to 8. Defaults to 4. Cells are still prepared in priority order. |
-| `--prefetch-nm RADIUS` | Radius for nearby downloads and preprocessing. Defaults to 200 NM. Set 0 to fetch only cells needed by the visible view. |
+| `--prefetch-nm RADIUS` | Radius for nearby ENC and relief downloads. Defaults to 200 NM. Set 0 to fetch only the visible area. |
 | `--profile` | Print average Vulkan frame times and draw counts, peak geometry, staging and multisample allocations, and the device wait time at shutdown. Reports GPU render time when the queue supports timestamps. |
 
 For example, to benchmark a cached area at a fixed window size:

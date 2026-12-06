@@ -28,13 +28,22 @@ FetchContent_Declare(experiment2
 FetchContent_MakeAvailable(experiment2)
 set(PORTRAYAL_SOURCE "${experiment2_SOURCE_DIR}/src")
 
+# Share Experiment 1's raster sampler without building its standalone viewer.
+set(RELIEF_REVISION ff2e0e730b79d4f063320b3d74bf157c6280e1c0)
+FetchContent_Declare(experiment1
+    GIT_REPOSITORY https://github.com/bareboat-necessities/chart-experiment1.git
+    GIT_TAG "${RELIEF_REVISION}"
+    SOURCE_SUBDIR cmake/relief-source-only)
+FetchContent_MakeAvailable(experiment1)
+set(RELIEF_SOURCE "${experiment1_SOURCE_DIR}/src")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-Wall -Wextra -Wpedantic)
 
 set(SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-foreach(SHADER chart.vert chart.frag raster.vert raster.frag)
+foreach(SHADER chart.vert chart.frag raster.vert raster.frag relief.vert relief.frag)
     string(REPLACE "." "_" SYMBOL "${SHADER}")
     set(SPV "${SHADER_DIR}/${SHADER}.spv")
     set(HEADER "${SHADER_DIR}/${SYMBOL}_spv.hpp")
@@ -57,10 +66,11 @@ add_library(chart-data STATIC
     "${PORTRAYAL_SOURCE}/chart1_patterns.cpp" "${PORTRAYAL_SOURCE}/chart1_instructions.cpp"
     "${PORTRAYAL_SOURCE}/palette.cpp" "${PORTRAYAL_SOURCE}/portrayal_dates.cpp"
     "${PORTRAYAL_SOURCE}/download.cpp" "${PORTRAYAL_SOURCE}/feature_info.cpp"
+    "${RELIEF_SOURCE}/elevation_raster.cpp" "${RELIEF_SOURCE}/terrain.cpp" "${RELIEF_SOURCE}/enc_features.cpp"
     src/catalogue.cpp
     src/cache.cpp src/enc.cpp src/enc_signals.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
-    src/navigation.cpp src/charts.cpp src/png_snapshot.cpp)
-target_include_directories(chart-data PUBLIC src "${PORTRAYAL_SOURCE}")
+    src/navigation.cpp src/charts.cpp src/png_snapshot.cpp src/enc_relief.cpp src/relief_loader.cpp src/relief_mesh.cpp)
+target_include_directories(chart-data PUBLIC src "${PORTRAYAL_SOURCE}" PRIVATE "${RELIEF_SOURCE}")
 set_source_files_properties(src/catalogue.cpp PROPERTIES COMPILE_DEFINITIONS
     "EXPERIMENT2_ENC_HEADER=\"${PORTRAYAL_SOURCE}/enc.hpp\"")
 target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA PkgConfig::CATALOGUE OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
@@ -93,4 +103,7 @@ if(BUILD_TESTING)
     add_executable(enc-signals-tests tests/enc_signals_tests.cpp)
     target_link_libraries(enc-signals-tests PRIVATE chart-data PkgConfig::CHART_DATA)
     add_test(NAME enc-signals-tests COMMAND enc-signals-tests)
+    add_executable(relief-tests tests/relief_tests.cpp)
+    target_link_libraries(relief-tests PRIVATE chart-data PkgConfig::CHART_DATA)
+    add_test(NAME relief-tests COMMAND relief-tests)
 endif()

@@ -26,6 +26,7 @@ public:
     void cancel() { worker_.request_stop(); }
 
     bool request(Bounds bounds, std::uint32_t width, std::uint32_t height);
+    void suspend();
     std::optional<NoaaViewUpdate> take();
 
 private:
@@ -46,6 +47,7 @@ private:
     std::mutex mutex_;
     std::condition_variable_any changed_;
     std::optional<Request> view_;
+    std::uint64_t generation_{};
     std::optional<NoaaViewUpdate> update_;
     std::stop_source downloadStop_;
     std::jthread worker_;

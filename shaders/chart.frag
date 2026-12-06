@@ -3,10 +3,12 @@
 layout(location = 0) in vec4 color;
 layout(location = 1) in vec2 texturePosition;
 layout(location = 2) flat in uint usesAtlas;
+layout(location = 3) flat in uint areaFill;
 layout(location = 0) out vec4 outputColor;
 
 layout(set = 0, binding = 0) uniform sampler2D symbolAtlas;
 layout(constant_id = 0) const bool srgbTarget = false;
+layout(constant_id = 1) const bool reliefOverlay = false;
 
 vec3 toLinear(vec3 srgb) {
     return mix(pow((srgb + 0.055) / 1.055, vec3(2.4)), srgb / 12.92,
@@ -50,6 +52,9 @@ vec4 sampleAtlas(vec2 position, vec2 dx, vec2 dy) {
 void main() {
     vec2 dx = dFdx(texturePosition);
     vec2 dy = dFdy(texturePosition);
+    if (reliefOverlay && areaFill != 0u) {
+        discard;
+    }
     outputColor = color;
     if (usesAtlas != 0u) {
         vec4 sampleColor = sampleAtlas(texturePosition, dx, dy);

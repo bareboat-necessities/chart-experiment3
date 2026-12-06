@@ -136,7 +136,8 @@ jobs:
             exit 1
           fi
           timeout 150s xvfb-run -a bash tests/native_navigation.sh "$plotter" "$cache"
-          timeout 100s xvfb-run -a bash tests/native_orientation.sh "$plotter" "$cache"
+          timeout 100s xvfb-run -a -s '-screen 0 1280x800x24 -noreset' \
+            bash tests/native_orientation.sh "$plotter" "$cache" build/relief-tests
 
       - name: Upload the tested Debian package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

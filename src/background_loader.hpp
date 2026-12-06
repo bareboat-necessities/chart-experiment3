@@ -29,6 +29,7 @@ public:
 
     void requestViewport(NoaaViewport viewport);
     std::optional<LoadUpdate> take();
+    [[nodiscard]] bool busy() const;
 private:
     struct ViewRequest {
         NoaaViewport viewport;
@@ -43,10 +44,11 @@ private:
     const std::uint32_t wakeEvent_;
     const bool followViewport_;
     const bool pinStartupCells_;
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable_any changed_;
     std::optional<ViewRequest> viewport_;
     bool viewportPending_{};
+    bool busy_{true};
     std::stop_source viewportStop_;
     std::optional<LoadUpdate> updates_;
     std::jthread worker_;

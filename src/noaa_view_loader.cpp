@@ -24,11 +24,20 @@ bool NoaaViewLoader::request(Bounds bounds, std::uint32_t width, std::uint32_t h
 
     constexpr auto settle = std::chrono::milliseconds(200);
     const auto due = std::chrono::steady_clock::now() + (offline_ ? std::chrono::milliseconds(0) : settle);
-    view_ = Request{bounds, width, height, view_ ? view_->id + 1 : 1, due};
+    view_ = Request{bounds, width, height, ++generation_, due};
     update_.reset();
     downloadStop_.request_stop();
     changed_.notify_one();
     return true;
+}
+
+void NoaaViewLoader::suspend() {
+    const std::lock_guard lock(mutex_);
+    if (!view_) return;
+    view_.reset();
+    update_.reset();
+    downloadStop_.request_stop();
+    changed_.notify_one();
 }
 
 std::optional<NoaaViewUpdate> NoaaViewLoader::take() {
@@ -45,7 +54,7 @@ void NoaaViewLoader::run(std::stop_token stop) {
         }
 
         const Request next = *view_;
-        if (changed_.wait_until(lock, stop, next.due, [&] { return view_->id != next.id; })) {
+        if (changed_.wait_until(lock, stop, next.due, [&] { return !view_ || view_->id != next.id; })) {
             continue;
         }
         if (stop.stop_requested()) {
@@ -69,7 +78,7 @@ void NoaaViewLoader::run(std::stop_token stop) {
         }
 
         lock.lock();
-        if (!token.stop_requested() && view_->id == next.id) {
+        if (!token.stop_requested() && view_ && view_->id == next.id) {
             update_ = std::move(result);
             SDL_Event event{};
             event.type = wakeEvent_;

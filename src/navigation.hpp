@@ -6,7 +6,12 @@
 
 namespace chart {
 
-inline constexpr double maximumViewTilt = 60.0;
+inline constexpr double reliefTiltThreshold = 60.0;
+inline constexpr double maximumViewTilt = 80.0;
+
+[[nodiscard]] constexpr bool usesRelief(View view) {
+    return view.tilt > reliefTiltThreshold;
+}
 
 // World-to-camera rows. The camera axes point right and up.
 struct ViewBasis {
