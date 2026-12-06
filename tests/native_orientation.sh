@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-plotter=$(realpath "${1:?usage: native_orientation.sh PLOTTER SEED_CACHE}")
+plotter=$(realpath "${1:?usage: native_orientation.sh PLOTTER SEED_CACHE RELIEF_TESTS}")
 seed=$(realpath "${2:?pass a cache with US5BOSCD.zip and the IHO catalogue}")
+relief_fixture=$(realpath "${3:?pass the relief-tests executable to generate a DEM fixture}")
 work=$(mktemp -d)
 cache="$work/cache"
 plotter_pid=
@@ -44,6 +45,23 @@ snapshot tilted --tilt 45
 cmp "$work/default.png" "$work/level.png"
 if cmp -s "$work/default.png" "$work/rotated.png" || cmp -s "$work/default.png" "$work/tilted.png"; then
     printf '%s\n' 'Vulkan rendered the same image after rotation or tilt.' >&2
+    exit 1
+fi
+
+snapshot without_dem_at_60 --tilt 60
+snapshot without_dem_at_80 --tilt 80
+"$relief_fixture" --write-boston-dem "$cache"
+snapshot with_dem_at_60 --tilt 60
+snapshot with_dem_at_80 --tilt 80
+cmp "$work/without_dem_at_60.png" "$work/with_dem_at_60.png"
+if cmp -s "$work/without_dem_at_80.png" "$work/with_dem_at_80.png"; then
+    printf '%s\n' 'A cached elevation model did not affect Vulkan output at 80 degrees.' >&2
+    exit 1
+fi
+
+if "$plotter" --tilt 80.01 > "$work/out-of-range.log" 2>&1 ||
+   ! grep -Fq -- '--tilt requires an angle from 0 to 80 degrees' "$work/out-of-range.log"; then
+    printf '%s\n' 'An angle above 80 degrees was accepted.' >&2
     exit 1
 fi
 
@@ -101,12 +119,14 @@ wait_for 'the level view after reset' title_matches ' m/px$'
 xdotool mousemove --sync --window "$window" 280 240 mousedown 3
 xdotool mousemove --sync --window "$window" 364 160 mouseup 3
 wait_for 'the rotated and tilted mouse view' title_matches ' \| Rotation 24° \| Tilt 18°$'
-saved_title=$(xdotool getwindowname "$window")
+xdotool key --repeat 20 w
+wait_for 'keyboard tilt clamped at 80 degrees' title_matches ' \| Rotation 24° \| Tilt 80°'
 close_plotter
 
 open_plotter restart
-restored_title() { [[ $(xdotool getwindowname "$window") == "$saved_title" ]]; }
-wait_for 'the saved orientation after restart' restored_title
+wait_for 'the saved 80-degree tilt after restart' title_matches ' \| Rotation 24° \| Tilt 80°'
+xdotool key r
+wait_for 'the level view after resetting 80-degree tilt' title_matches ' m/px$'
 close_plotter
 
 if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$work/"*.log; then

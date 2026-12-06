@@ -82,8 +82,15 @@ void testOrientation() {
     actual = navigation.worldAt(destination);
     expect(close(actual.x, anchored.x) && close(actual.y, anchored.y),
            "A simultaneous drag, zoom, and reorientation moved its anchor");
-    expect(close(navigation.view().rotation, 135) && close(navigation.view().tilt, 60),
+    expect(close(navigation.view().rotation, 135) && close(navigation.view().tilt, 80),
            "Rotation did not wrap or tilt did not clamp");
+
+    navigation.restore({{0, 0}, 1, 0, 80}, viewport);
+    const auto steepBounds = chart::viewportBounds(navigation.view(), viewport);
+    const auto lowerEdge = navigation.worldAt({viewport.x * 0.5, viewport.y});
+    expect(close(steepBounds.west, -500) && close(steepBounds.east, 500) &&
+           close(steepBounds.south, lowerEdge.y) && steepBounds.south < -1000 &&
+           close(steepBounds.north, -lowerEdge.y), "The 80-degree footprint omitted visible terrain");
 
     navigation.restore({chart::mercator(179.9, 42), 250, 25, 50}, viewport);
     const auto noaa = chart::noaaViewport(navigation.view(), viewport);
@@ -202,7 +209,7 @@ void testOfflineCoverage(const fs::path& root) {
 void testNoaaSession(const fs::path& root) {
     expect(!chart::readNoaaSession(root), "A missing NOAA session should fall back to normal startup");
     const chart::NoaaSession source{{{-7900000.123456789, 5200000.987654321}, 3.141592653589793,
-                                    -64.5, 37.25},
+                                    -64.5, 80},
                                     {"US5BOSCD", "US5BOSCE"}};
     chart::writeNoaaSession(root, source);
     const auto restored = chart::readNoaaSession(root);

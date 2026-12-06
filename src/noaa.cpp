@@ -67,7 +67,7 @@ std::size_t writeDownload(char* buffer, std::size_t size, std::size_t count, voi
 }
 
 void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_t limit, std::stop_token stop,
-               long timeoutSeconds = 300) {
+               long timeoutSeconds = 300, const char* accept = nullptr) {
     if (stop.stop_requested()) {
         throw std::runtime_error("NOAA download canceled");
     }
@@ -103,6 +103,9 @@ void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_
     curl_easy_setopt(transfer.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(limit));
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEFUNCTION, writeDownload);
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEDATA, &sink);
+    const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
+        accept ? curl_slist_append(nullptr, accept) : nullptr, curl_slist_free_all);
+    if (headers) curl_easy_setopt(transfer.get(), CURLOPT_HTTPHEADER, headers.get());
     // Reuse DNS and HTTPS connections on each download worker. Waking the
     // multi handle interrupts a stalled transfer when the viewport moves or closes.
     thread_local const std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> client(
@@ -250,14 +253,21 @@ void downloadPortrayalBundle(std::string_view url, const fs::path& destination, 
     fetchNoaa(std::string(url), destination, maxCatalogBytes, stop);
 }
 
+void downloadReliefRaster(std::string_view url, const fs::path& destination, std::stop_token stop) {
+    const auto* header = destination.extension() == ".tif" ? "Accept: image/tiff" : "Accept: application/x-netcdf";
+    fetchNoaa(std::string(url), destination, 8ULL << 20, stop, 15L, header);
+}
+
 void downloadNoaaDisplayImage(std::string_view query, const fs::path& destination, std::stop_token stop) {
     constexpr std::string_view endpoint = "https://gis.charttools.noaa.gov/arcgis/rest/services/MCS/ENCOnline/"
                                           "MapServer/exts/MaritimeChartService/WMSServer?";
     fetchNoaa(std::string(endpoint).append(query), destination, maxNoaaDisplayImageBytes, stop, 30L);
 }
 
-std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir, std::stop_token stop) {
+std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir, std::stop_token stop,
+                                       std::uint64_t expandedLimit) {
     const auto reader = openZip(zip);
+    const auto limit = std::min(expandedLimit, maxExpandedBytes);
     fs::create_directories(dir);
     if (!fs::is_directory(fs::symlink_status(dir)) || !fs::is_empty(dir)) {
         throw std::runtime_error("ENC ZIP extraction directory must be a private empty directory");
@@ -289,8 +299,8 @@ std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir
             throw std::runtime_error("Invalid or duplicate ENC ZIP entry: " + relative.string());
         }
         const auto declaredSize = archive_entry_size(entry);
-        if (declaredSize < 0 || static_cast<std::uint64_t>(declaredSize) > maxExpandedBytes - expandedBytes) {
-            throw std::runtime_error("ENC ZIP exceeds the 3 GiB extraction limit");
+        if (declaredSize < 0 || static_cast<std::uint64_t>(declaredSize) > limit - expandedBytes) {
+            throw std::runtime_error("ENC ZIP exceeds the extraction limit of " + std::to_string(limit) + " bytes");
         }
         fs::create_directories(target.parent_path());
         std::ofstream output(target, std::ios::binary);
@@ -306,8 +316,8 @@ std::vector<fs::path> extractEncArchive(const fs::path& zip, const fs::path& dir
             if (bytes == 0) {
                 break;
             }
-            if (static_cast<std::uint64_t>(bytes) > maxExpandedBytes - expandedBytes) {
-                throw std::runtime_error("ENC ZIP exceeds the 3 GiB extraction limit");
+            if (static_cast<std::uint64_t>(bytes) > limit - expandedBytes) {
+                throw std::runtime_error("ENC ZIP exceeds the extraction limit of " + std::to_string(limit) + " bytes");
             }
             expandedBytes += static_cast<std::uint64_t>(bytes);
             output.write(buffer.data(), bytes);

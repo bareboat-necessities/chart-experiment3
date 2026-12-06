@@ -4,10 +4,13 @@
 
 #include <memory>
 #include <optional>
+#include <vector>
 
 struct SDL_Window;
 
 namespace chart {
+
+struct ReliefMesh;
 
 struct RendererOptions {
     unsigned samples{4};
@@ -27,6 +30,7 @@ public:
     // thread and unregister them before modifying or destroying them.
     void addChart(const Chart& chart);
     void removeChart(const Chart& chart);
+    void setRelief(std::vector<std::shared_ptr<const ReliefMesh>> meshes);
     // Copy the north-up RGBA image and present it over the native charts.
     void setRaster(const Raster& raster);
     void clearRaster();

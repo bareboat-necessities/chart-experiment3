@@ -1,10 +1,13 @@
 #include "renderer.hpp"
 #include "navigation.hpp"
+#include "relief_mesh.hpp"
 
 #include "chart_frag_spv.hpp"
 #include "chart_vert_spv.hpp"
 #include "raster_frag_spv.hpp"
 #include "raster_vert_spv.hpp"
+#include "relief_frag_spv.hpp"
+#include "relief_vert_spv.hpp"
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -15,6 +18,7 @@
 #include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <numbers>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -180,7 +184,7 @@ struct Buffer {
     }
 };
 
-enum class BufferPurpose { geometry, upload, readback };
+enum class BufferPurpose { geometry, relief, upload, readback };
 
 struct Texture {
     VkDevice device;
@@ -261,7 +265,7 @@ struct SwapImage {
     VkSemaphore presentReady{};
 };
 
-struct MultisampleColor {
+struct AttachmentImage {
     VkImage image{};
     VkDeviceMemory memory{};
     VkImageView view{};
@@ -296,11 +300,46 @@ struct RasterTransform {
     std::array<std::array<float, 2>, 4> corners;
 };
 
+struct ReliefTransform {
+    std::array<float, 2> origin;
+    std::array<float, 2> right;
+    std::array<float, 2> forward;
+    std::array<float, 2> worldToClip;
+    float cosine;
+    float sine;
+    float depthScale;
+    float groundToMercator;
+    float heightLimit;
+};
+
+struct ReliefGeometry {
+    std::shared_ptr<const ReliefMesh> mesh;
+    Buffer buffer;
+    std::uint64_t lastUse{};
+};
+
+struct VisibleRelief {
+    ReliefGeometry* geometry;
+    double shift;
+};
+
+enum class DrawPass { chart, raster, relief, reliefOverlay };
+
 static_assert(sizeof(ChartTransform) == 48);
 static_assert(sizeof(RasterTransform) == 32);
+static_assert(sizeof(ReliefTransform) == 52);
+static_assert(sizeof(ReliefVertex) == 24);
 
 double dot(Point a, Point b) {
     return a.x * b.x + a.y * b.y;
+}
+
+double reliefHeight(double elevation, double groundToMercator, double limit) {
+    // Match the continuous displacement in relief.vert.
+    const auto depth = std::max(0.0, -elevation);
+    const auto boost = 11.0 * (std::min(40.0, depth) + 100.0 * -std::expm1(-std::max(0.0, depth - 40.0) / 100.0));
+    const auto raw = (elevation - boost) * groundToMercator;
+    return raw * (limit / (limit + std::abs(raw)));
 }
 
 } // namespace
@@ -313,6 +352,7 @@ public:
     void initialize();
     void addChart(const Chart& chart);
     void removeChart(const Chart& chart);
+    void setRelief(std::vector<std::shared_ptr<const ReliefMesh>> meshes);
     void setRaster(const Raster& raster);
     void clearRaster();
     void requestSnapshot() {
@@ -331,10 +371,12 @@ private:
     void createFrames();
     void createTextureResources();
     [[nodiscard]] VkSampleCountFlagBits sampleCount(VkFormat format, VkExtent2D extent) const;
+    [[nodiscard]] VkFormat depthFormat(VkSampleCountFlagBits samples, VkExtent2D extent) const;
     void createPipeline(VkFormat format);
-    void createDrawPipeline(VkFormat format, bool rasterOverlay, VkPipeline& output) const;
-    bool createMultisampleImage();
-    void destroyMultisampleImage();
+    void createDrawPipeline(VkFormat format, DrawPass pass, VkPipeline& output) const;
+    bool createAttachment(AttachmentImage& attachment, VkFormat format, VkImageUsageFlags usage,
+                          VkImageAspectFlags aspect);
+    void destroyAttachment(AttachmentImage& attachment);
     void destroyImages();
     bool recreateSwapchain(int width, int height);
     void createImages();
@@ -351,7 +393,11 @@ private:
     void releaseCompletedTextures();
     void uploadTexture(VkCommandBuffer commands, Texture& texture) const;
     void uploadRaster(VkCommandBuffer commands);
+    void prepareRelief(View view, int width, int height);
+    std::size_t recordRelief(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const;
     void recordRaster(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height) const;
+    std::size_t recordNative(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height,
+                             VkPipeline pipeline) const;
     std::size_t recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                             int width, int height) const;
     void readGpuTime(std::size_t frame);
@@ -392,6 +438,17 @@ private:
     VkDescriptorSetLayout textureDescriptors_{};
     VkPipelineLayout rasterLayout_{};
     VkPipeline rasterPipeline_{};
+    VkPipelineLayout reliefLayout_{};
+    VkPipeline reliefPipeline_{};
+    VkPipeline reliefOverlayPipeline_{};
+    VkFormat depthFormat_{VK_FORMAT_UNDEFINED};
+    bool reliefEnabled_{};
+    std::vector<std::unique_ptr<ReliefGeometry>> reliefGeometry_;
+    std::vector<std::unique_ptr<ReliefGeometry>> retiredRelief_;
+    std::vector<VisibleRelief> visibleRelief_;
+    double depthHalfSpan_{};
+    double reliefGroundScale_{};
+    double reliefHeightLimit_{};
     std::unique_ptr<Texture> symbolTexture_;
     bool symbolAtlasLoaded_{};
     std::uint32_t background_{color(218, 226, 226)};
@@ -399,7 +456,8 @@ private:
     std::unique_ptr<Texture> activeRaster_;
     std::vector<std::unique_ptr<Texture>> retiredTextures_;
     std::vector<SwapImage> images_;
-    MultisampleColor multisampleColor_;
+    AttachmentImage multisampleColor_;
+    AttachmentImage depth_;
     bool swapchainDirty_{true};
     std::vector<VisibleTile> visible_;
     std::optional<View> selectedView_;
@@ -422,9 +480,12 @@ Renderer::Impl::~Impl() {
         destroyImages();
         vkDestroyPipeline(device_, pipeline_, nullptr);
         vkDestroyPipeline(device_, rasterPipeline_, nullptr);
+        vkDestroyPipeline(device_, reliefPipeline_, nullptr);
+        vkDestroyPipeline(device_, reliefOverlayPipeline_, nullptr);
         vkDestroyRenderPass(device_, renderPass_, nullptr);
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
         vkDestroyPipelineLayout(device_, rasterLayout_, nullptr);
+        vkDestroyPipelineLayout(device_, reliefLayout_, nullptr);
         symbolTexture_.reset();
         pendingRaster_.reset();
         activeRaster_.reset();
@@ -432,6 +493,8 @@ Renderer::Impl::~Impl() {
         vkDestroyDescriptorSetLayout(device_, textureDescriptors_, nullptr);
         vkDestroySampler(device_, textureSampler_, nullptr);
         pages_.clear();
+        reliefGeometry_.clear();
+        retiredRelief_.clear();
         snapshotBuffer_.reset();
         for (auto& frame : frames_) {
             frame.staging.reset();
@@ -667,6 +730,11 @@ void Renderer::Impl::createTextureResources() {
     pushConstants.size = sizeof(RasterTransform);
     check(vkCreatePipelineLayout(device_, &layout, nullptr, &rasterLayout_),
           "Vulkan raster pipeline layout creation");
+    pushConstants.size = sizeof(ReliefTransform);
+    layout.setLayoutCount = 0;
+    layout.pSetLayouts = nullptr;
+    check(vkCreatePipelineLayout(device_, &layout, nullptr, &reliefLayout_),
+          "Vulkan relief pipeline layout creation");
 
     constexpr std::array<std::uint8_t, 4> white{255, 255, 255, 255};
     symbolTexture_ = createTexture({1, 1}, white);
@@ -690,12 +758,31 @@ VkSampleCountFlagBits Renderer::Impl::sampleCount(VkFormat format, VkExtent2D ex
     return VK_SAMPLE_COUNT_1_BIT;
 }
 
+VkFormat Renderer::Impl::depthFormat(VkSampleCountFlagBits samples, VkExtent2D extent) const {
+    if (!(deviceProperties_.limits.framebufferDepthSampleCounts & samples)) return VK_FORMAT_UNDEFINED;
+    for (const auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) {
+        VkImageFormatProperties properties{};
+        if (vkGetPhysicalDeviceImageFormatProperties(
+                physical_, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
+                0, &properties) == VK_SUCCESS && (properties.sampleCounts & samples) &&
+            extent.width <= properties.maxExtent.width && extent.height <= properties.maxExtent.height) {
+            return format;
+        }
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
 void Renderer::Impl::createPipeline(VkFormat format) {
     vkDestroyPipeline(device_, pipeline_, nullptr);
     vkDestroyPipeline(device_, rasterPipeline_, nullptr);
+    vkDestroyPipeline(device_, reliefPipeline_, nullptr);
+    vkDestroyPipeline(device_, reliefOverlayPipeline_, nullptr);
     vkDestroyRenderPass(device_, renderPass_, nullptr);
     pipeline_ = {};
     rasterPipeline_ = {};
+    reliefPipeline_ = {};
+    reliefOverlayPipeline_ = {};
     renderPass_ = {};
 
     VkAttachmentDescription colorAttachment{};
@@ -716,48 +803,74 @@ void Renderer::Impl::createPipeline(VkFormat format) {
         // attachment is transient and never needs to be stored on its own.
         colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     }
-    const std::array attachments{colorAttachment, resolveAttachment};
+    const bool hasDepth = depthFormat_ != VK_FORMAT_UNDEFINED;
+    auto depthAttachment = colorAttachment;
+    depthAttachment.format = depthFormat_;
+    depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    const std::array attachments{colorAttachment, multisampled ? resolveAttachment : depthAttachment, depthAttachment};
     const VkAttachmentReference colorReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     const VkAttachmentReference resolveReference{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const VkAttachmentReference depthReference{multisampled ? 2U : 1U, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorReference;
     subpass.pResolveAttachments = multisampled ? &resolveReference : nullptr;
-    // All chart passes use the same graphics queue and share one transient
-    // color attachment. Order its writes across frames before clearing it again.
-    const VkSubpassDependency dependency{
+    subpass.pDepthStencilAttachment = hasDepth ? &depthReference : nullptr;
+    // Each transient attachment is shared by successive frames on this queue.
+    // Serialize its previous reads and writes before clearing it again.
+    VkSubpassDependency dependency{
         VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         multisampled ? VkAccessFlags{VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT} : 0U,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT, 0};
+    if (hasDepth) {
+        constexpr auto depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        constexpr auto depthAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependency.srcStageMask |= depthStages;
+        dependency.dstStageMask |= depthStages;
+        dependency.srcAccessMask |= depthAccess;
+        dependency.dstAccessMask |= depthAccess;
+    }
     auto renderPass = vkInfo<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
-    renderPass.attachmentCount = multisampled ? 2U : 1U;
+    renderPass.attachmentCount = 1U + multisampled + hasDepth;
     renderPass.pAttachments = attachments.data();
     renderPass.subpassCount = 1;
     renderPass.pSubpasses = &subpass;
     renderPass.dependencyCount = 1;
     renderPass.pDependencies = &dependency;
     check(vkCreateRenderPass(device_, &renderPass, nullptr, &renderPass_), "Vulkan chart render pass creation");
-    createDrawPipeline(format, false, pipeline_);
+    createDrawPipeline(format, DrawPass::chart, pipeline_);
     if (pendingRaster_ || activeRaster_) {
-        createDrawPipeline(format, true, rasterPipeline_);
+        createDrawPipeline(format, DrawPass::raster, rasterPipeline_);
+    }
+    if (hasDepth) {
+        createDrawPipeline(format, DrawPass::relief, reliefPipeline_);
+        createDrawPipeline(format, DrawPass::reliefOverlay, reliefOverlayPipeline_);
     }
 }
 
-void Renderer::Impl::createDrawPipeline(VkFormat format, bool rasterOverlay, VkPipeline& output) const {
+void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeline& output) const {
     using Words = std::span<const std::uint32_t>;
-    const Shader vertex(device_, rasterOverlay ? Words(raster_vert_spv) : Words(chart_vert_spv));
-    const Shader fragment(device_, rasterOverlay ? Words(raster_frag_spv) : Words(chart_frag_spv));
-    const VkBool32 srgb = srgbFormat(format);
-    const VkSpecializationMapEntry map{0, 0, sizeof(srgb)};
-    const VkSpecializationInfo specialization{1, &map, sizeof(srgb), &srgb};
+    const bool rasterOverlay = pass == DrawPass::raster;
+    const bool relief = pass == DrawPass::relief;
+    const bool reliefOverlay = pass == DrawPass::reliefOverlay;
+    const Shader vertex(device_, relief ? Words(relief_vert_spv)
+                                        : rasterOverlay ? Words(raster_vert_spv) : Words(chart_vert_spv));
+    const Shader fragment(device_, relief ? Words(relief_frag_spv)
+                                          : rasterOverlay ? Words(raster_frag_spv) : Words(chart_frag_spv));
+    const std::array<VkBool32, 2> options{srgbFormat(format), reliefOverlay};
+    const std::array<VkSpecializationMapEntry, 2> map{{{0, 0, sizeof(VkBool32)},
+                                                     {1, sizeof(VkBool32), sizeof(VkBool32)}}};
+    const VkSpecializationInfo specialization{rasterOverlay || relief ? 1U : 2U, map.data(), sizeof(options),
+                                              options.data()};
     std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[0].module = vertex.module;
     stages[0].pName = "main";
-    stages[0].pSpecializationInfo = rasterOverlay ? nullptr : &specialization;
+    stages[0].pSpecializationInfo = rasterOverlay || relief ? nullptr : &specialization;
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fragment.module;
@@ -765,6 +878,7 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, bool rasterOverlay, VkP
     stages[1].pSpecializationInfo = &specialization;
 
     const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputBindingDescription reliefBinding{0, sizeof(ReliefVertex), VK_VERTEX_INPUT_RATE_VERTEX};
     const std::array<VkVertexInputAttributeDescription, 5> attributes{{
         {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, x)},
         {1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, offsetX)},
@@ -772,13 +886,17 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, bool rasterOverlay, VkP
         {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)},
         {4, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, offsetScale)},
     }};
+    const std::array<VkVertexInputAttributeDescription, 2> reliefAttributes{{
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ReliefVertex, x)},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ReliefVertex, nx)},
+    }};
     auto vertexInput = vkInfo<VkPipelineVertexInputStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
     if (!rasterOverlay) {
         vertexInput.vertexBindingDescriptionCount = 1;
-        vertexInput.pVertexBindingDescriptions = &binding;
-        vertexInput.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
-        vertexInput.pVertexAttributeDescriptions = attributes.data();
+        vertexInput.pVertexBindingDescriptions = relief ? &reliefBinding : &binding;
+        vertexInput.vertexAttributeDescriptionCount = relief ? reliefAttributes.size() : attributes.size();
+        vertexInput.pVertexAttributeDescriptions = relief ? reliefAttributes.data() : attributes.data();
     }
     auto assembly = vkInfo<VkPipelineInputAssemblyStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
@@ -793,6 +911,10 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, bool rasterOverlay, VkP
     auto multisample = vkInfo<VkPipelineMultisampleStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     multisample.rasterizationSamples = samples_;
+    auto depth = vkInfo<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+    depth.depthTestEnable = relief || reliefOverlay;
+    depth.depthWriteEnable = relief;
+    depth.depthCompareOp = reliefOverlay ? VK_COMPARE_OP_GREATER : VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState attachment{};
     attachment.blendEnable = VK_TRUE;
     attachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
@@ -816,9 +938,10 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, bool rasterOverlay, VkP
     pipeline.pViewportState = &viewport;
     pipeline.pRasterizationState = &raster;
     pipeline.pMultisampleState = &multisample;
+    pipeline.pDepthStencilState = depthFormat_ != VK_FORMAT_UNDEFINED ? &depth : nullptr;
     pipeline.pColorBlendState = &blend;
     pipeline.pDynamicState = &dynamic;
-    pipeline.layout = rasterOverlay ? rasterLayout_ : pipelineLayout_;
+    pipeline.layout = relief ? reliefLayout_ : rasterOverlay ? rasterLayout_ : pipelineLayout_;
     pipeline.renderPass = renderPass_;
     check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipeline, nullptr, &output),
           "Vulkan chart pipeline creation");
@@ -831,7 +954,8 @@ void Renderer::Impl::destroyImages() {
         vkDestroyImageView(device_, image.view, nullptr);
     }
     images_.clear();
-    destroyMultisampleImage();
+    destroyAttachment(multisampleColor_);
+    destroyAttachment(depth_);
     vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = {};
 }
@@ -894,9 +1018,15 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
         return false;
     }
     check(result, "Vulkan swapchain creation");
-    const auto samples = sampleCount(surfaceFormat.format, extent);
-    if (surfaceFormat.format != format_ || samples != samples_) {
+    auto samples = sampleCount(surfaceFormat.format, extent);
+    auto depth = reliefEnabled_ ? depthFormat(samples, extent) : VK_FORMAT_UNDEFINED;
+    if (reliefEnabled_ && depth == VK_FORMAT_UNDEFINED) {
+        depth = depthFormat(VK_SAMPLE_COUNT_1_BIT, extent);
+        if (depth != VK_FORMAT_UNDEFINED) samples = VK_SAMPLE_COUNT_1_BIT;
+    }
+    if (surfaceFormat.format != format_ || samples != samples_ || depth != depthFormat_) {
         samples_ = samples;
+        depthFormat_ = depth;
         createPipeline(surfaceFormat.format);
         format_ = surfaceFormat.format;
     }
@@ -906,7 +1036,8 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
     return true;
 }
 
-bool Renderer::Impl::createMultisampleImage() {
+bool Renderer::Impl::createAttachment(AttachmentImage& attachment, VkFormat format, VkImageUsageFlags usage,
+                                      VkImageAspectFlags aspect) {
     const auto available = [](VkResult result, const char* operation) {
         if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
             return false;
@@ -916,23 +1047,21 @@ bool Renderer::Impl::createMultisampleImage() {
     };
     auto image = vkInfo<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
     image.imageType = VK_IMAGE_TYPE_2D;
-    image.format = format_;
+    image.format = format;
     image.extent = {extent_.width, extent_.height, 1};
     image.mipLevels = 1;
     image.arrayLayers = 1;
     image.samples = samples_;
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
-    image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    image.usage = usage | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
     image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VkImage multisampleImage{};
-    if (!available(vkCreateImage(device_, &image, nullptr, &multisampleImage),
-                   "Vulkan multisample chart image creation")) {
+    if (!available(vkCreateImage(device_, &image, nullptr, &attachment.image),
+                   "Vulkan transient chart image creation")) {
         return false;
     }
-    multisampleColor_.image = multisampleImage;
 
     VkMemoryRequirements requirements{};
-    vkGetImageMemoryRequirements(device_, multisampleColor_.image, &requirements);
+    vkGetImageMemoryRequirements(device_, attachment.image, &requirements);
     auto type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                                         VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
     if (!type) {
@@ -944,37 +1073,30 @@ bool Renderer::Impl::createMultisampleImage() {
     auto allocation = vkInfo<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
     allocation.allocationSize = requirements.size;
     allocation.memoryTypeIndex = *type;
-    VkDeviceMemory multisampleMemory{};
-    if (!available(vkAllocateMemory(device_, &allocation, nullptr, &multisampleMemory),
-                   "Vulkan multisample chart allocation")) {
+    if (!available(vkAllocateMemory(device_, &allocation, nullptr, &attachment.memory),
+                   "Vulkan transient chart allocation")) {
         return false;
     }
-    multisampleColor_.memory = multisampleMemory;
-    multisampleColor_.bytes = requirements.size;
-    if (!available(vkBindImageMemory(device_, multisampleColor_.image, multisampleColor_.memory, 0),
-                   "Vulkan multisample chart memory binding")) {
+    attachment.bytes = requirements.size;
+    if (!available(vkBindImageMemory(device_, attachment.image, attachment.memory, 0),
+                   "Vulkan transient chart memory binding")) {
         return false;
     }
 
     auto view = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-    view.image = multisampleColor_.image;
+    view.image = attachment.image;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view.format = format_;
-    view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkImageView multisampleView{};
-    if (!available(vkCreateImageView(device_, &view, nullptr, &multisampleView),
-                   "Vulkan multisample chart image view creation")) {
-        return false;
-    }
-    multisampleColor_.view = multisampleView;
-    return true;
+    view.format = format;
+    view.subresourceRange = {aspect, 0, 1, 0, 1};
+    return available(vkCreateImageView(device_, &view, nullptr, &attachment.view),
+                     "Vulkan transient chart image view creation");
 }
 
-void Renderer::Impl::destroyMultisampleImage() {
-    vkDestroyImageView(device_, multisampleColor_.view, nullptr);
-    vkDestroyImage(device_, multisampleColor_.image, nullptr);
-    vkFreeMemory(device_, multisampleColor_.memory, nullptr);
-    multisampleColor_ = {};
+void Renderer::Impl::destroyAttachment(AttachmentImage& attachment) {
+    vkDestroyImageView(device_, attachment.view, nullptr);
+    vkDestroyImage(device_, attachment.image, nullptr);
+    vkFreeMemory(device_, attachment.memory, nullptr);
+    attachment = {};
 }
 
 void Renderer::Impl::createImages() {
@@ -982,10 +1104,20 @@ void Renderer::Impl::createImages() {
         return vkGetSwapchainImagesKHR(device_, swapchain_, count, values);
     }, "Vulkan swapchain image query");
     images_.resize(handles.size());
-    if (samples_ != VK_SAMPLE_COUNT_1_BIT && !createMultisampleImage()) {
-        destroyMultisampleImage();
+    if (samples_ != VK_SAMPLE_COUNT_1_BIT &&
+        !createAttachment(multisampleColor_, format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
+        destroyAttachment(multisampleColor_);
         samples_ = VK_SAMPLE_COUNT_1_BIT;
+        if (depthFormat_ != VK_FORMAT_UNDEFINED) depthFormat_ = depthFormat(samples_, extent_);
         createPipeline(format_);
+    }
+    if (depthFormat_ != VK_FORMAT_UNDEFINED &&
+        !createAttachment(depth_, depthFormat_, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        destroyAttachment(depth_);
+        depthFormat_ = VK_FORMAT_UNDEFINED;
+        createPipeline(format_);
+        std::clog << "Vulkan relief depth attachment unavailable\n";
     }
     for (std::size_t index = 0; index < handles.size(); ++index) {
         auto& entry = images_[index];
@@ -997,10 +1129,12 @@ void Renderer::Impl::createImages() {
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         check(vkCreateImageView(device_, &view, nullptr, &entry.view), "Vulkan chart image view creation");
         const bool multisampled = samples_ != VK_SAMPLE_COUNT_1_BIT;
-        const std::array attachments{multisampled ? multisampleColor_.view : entry.view, entry.view};
+        const bool hasDepth = depthFormat_ != VK_FORMAT_UNDEFINED;
+        const std::array attachments{multisampled ? multisampleColor_.view : entry.view,
+                                     multisampled ? entry.view : depth_.view, depth_.view};
         auto framebuffer = vkInfo<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
         framebuffer.renderPass = renderPass_;
-        framebuffer.attachmentCount = multisampled ? 2U : 1U;
+        framebuffer.attachmentCount = 1U + multisampled + hasDepth;
         framebuffer.pAttachments = attachments.data();
         framebuffer.width = extent_.width;
         framebuffer.height = extent_.height;
@@ -1033,6 +1167,9 @@ void Renderer::Impl::createBuffer(Buffer& buffer, VkDeviceSize capacity, BufferP
     case BufferPurpose::geometry:
         info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         break;
+    case BufferPurpose::relief:
+        info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        break;
     case BufferPurpose::upload:
         info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
         break;
@@ -1050,6 +1187,9 @@ void Renderer::Impl::createBuffer(Buffer& buffer, VkDeviceSize capacity, BufferP
         if (!type) {
             type = memoryType(requirements.memoryTypeBits, host);
         }
+    } else if (purpose == BufferPurpose::relief) {
+        type = memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host);
+        if (!type) type = memoryType(requirements.memoryTypeBits, host);
     } else if (purpose == BufferPurpose::upload) {
         type = memoryType(requirements.memoryTypeBits, host);
     } else {
@@ -1152,7 +1292,7 @@ void Renderer::Impl::setRaster(const Raster& raster) {
     auto texture = createTexture({raster.width, raster.height}, raster.rgba);
     texture->bounds = raster.bounds;
     if (renderPass_ && !rasterPipeline_) {
-        createDrawPipeline(format_, true, rasterPipeline_);
+        createDrawPipeline(format_, DrawPass::raster, rasterPipeline_);
     }
     pendingRaster_ = std::move(texture);
 }
@@ -1163,6 +1303,106 @@ void Renderer::Impl::clearRaster() {
         retiredTextures_.push_back(std::move(activeRaster_));
     }
     releaseCompletedTextures();
+}
+
+void Renderer::Impl::setRelief(std::vector<std::shared_ptr<const ReliefMesh>> meshes) {
+    std::vector<std::unique_ptr<ReliefGeometry>> next;
+    next.reserve(meshes.size());
+    for (auto& mesh : meshes) {
+        if (!mesh || !mesh->bounds.valid() || mesh->vertices.empty() || mesh->indices.empty()) continue;
+        const auto existing = std::ranges::find_if(reliefGeometry_, [&](const auto& geometry) {
+            return geometry && geometry->mesh == mesh;
+        });
+        if (existing != reliefGeometry_.end()) {
+            next.push_back(std::move(*existing));
+        } else {
+            auto geometry = std::make_unique<ReliefGeometry>();
+            geometry->mesh = std::move(mesh);
+            next.push_back(std::move(geometry));
+        }
+    }
+    for (auto& geometry : reliefGeometry_) {
+        if (geometry && geometry->lastUse > completedSerial_) retiredRelief_.push_back(std::move(geometry));
+    }
+    reliefGeometry_ = std::move(next);
+}
+
+void Renderer::Impl::prepareRelief(View view, int width, int height) {
+    std::erase_if(retiredRelief_, [this](const auto& geometry) { return geometry->lastUse <= completedSerial_; });
+    visibleRelief_.clear();
+    if (!usesRelief(view) || !reliefPipeline_) return;
+
+    constexpr auto radius = worldWidth / (2.0 * std::numbers::pi);
+    const auto radians = view.tilt * std::numbers::pi / 180.0;
+    const double sine = std::sin(radians), cosine = std::cos(radians);
+    const auto basis = viewBasis(view);
+    const Point forward{-basis.horizontal.y, basis.horizontal.x};
+    const double halfWidth = width * view.metersPerPixel * 0.5;
+    const double halfHeight = height * view.metersPerPixel * 0.5;
+    reliefGroundScale_ = std::cosh(view.center.y / radius);
+    reliefHeightLimit_ = std::max(1.0, 0.7 * halfHeight / sine);
+    depthHalfSpan_ = 1.0;
+    for (auto& item : reliefGeometry_) {
+        const auto& mesh = *item->mesh;
+        const auto center = mesh.bounds.center();
+        const auto minimumHeight = reliefHeight(mesh.minimumElevation, reliefGroundScale_, reliefHeightLimit_);
+        const auto maximumHeight = reliefHeight(mesh.maximumElevation, reliefGroundScale_, reliefHeightLimit_);
+        const Point half{(mesh.bounds.east - mesh.bounds.west) * 0.5,
+                         (mesh.bounds.north - mesh.bounds.south) * 0.5};
+        const auto halfAlong = [half](Point axis) { return std::abs(axis.x) * half.x + std::abs(axis.y) * half.y; };
+        const double halfForward = halfAlong(forward);
+        const double nearest = std::round((view.center.x - center.x) / worldWidth);
+        for (int copy = -1; copy <= 1; ++copy) {
+            const auto shift = (nearest + copy) * worldWidth;
+            const Point delta{center.x + shift - view.center.x, center.y - view.center.y};
+            const auto forwardCenter = dot(delta, forward);
+            if (std::abs(dot(delta, basis.horizontal)) > halfWidth + halfAlong(basis.horizontal) ||
+                (forwardCenter - halfForward) * cosine + minimumHeight * sine > halfHeight ||
+                (forwardCenter + halfForward) * cosine + maximumHeight * sine < -halfHeight) continue;
+
+            if (!item->buffer.buffer) {
+                const auto vertices = mesh.vertices.size() * sizeof(ReliefVertex);
+                const auto indices = mesh.indices.size() * sizeof(std::uint32_t);
+                createBuffer(item->buffer, vertices + indices, BufferPurpose::relief);
+                std::memcpy(item->buffer.mapped, mesh.vertices.data(), vertices);
+                std::memcpy(item->buffer.mapped + vertices, mesh.indices.data(), indices);
+            }
+            const double near = (forwardCenter - halfForward) * sine - maximumHeight * cosine;
+            const double far = (forwardCenter + halfForward) * sine - minimumHeight * cosine;
+            depthHalfSpan_ = std::max({depthHalfSpan_, std::abs(near), std::abs(far)});
+            item->lastUse = serial_;
+            visibleRelief_.push_back({item.get(), shift});
+        }
+    }
+}
+
+std::size_t Renderer::Impl::recordRelief(VkCommandBuffer commands, View view, ViewBasis basis,
+                                        int width, int height) const {
+    if (visibleRelief_.empty()) return 0;
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, reliefPipeline_);
+    const auto radians = view.tilt * std::numbers::pi / 180.0;
+    const auto right = static_cast<float>(basis.horizontal.x);
+    const auto forward = static_cast<float>(basis.horizontal.y);
+    ReliefTransform transform{
+        {}, {right, forward}, {-forward, right},
+        {static_cast<float>(2.0 / (width * view.metersPerPixel)),
+         static_cast<float>(-2.0 / (height * view.metersPerPixel))},
+        static_cast<float>(std::cos(radians)), static_cast<float>(std::sin(radians)),
+        static_cast<float>(0.49 / depthHalfSpan_), static_cast<float>(reliefGroundScale_),
+        static_cast<float>(reliefHeightLimit_)};
+    constexpr VkDeviceSize bufferOffset{};
+    for (auto draw : visibleRelief_) {
+        const auto& geometry = *draw.geometry;
+        const auto& mesh = *geometry.mesh;
+        transform.origin = {static_cast<float>(mesh.origin.x + draw.shift - view.center.x),
+                            static_cast<float>(mesh.origin.y - view.center.y)};
+        vkCmdBindVertexBuffers(commands, 0, 1, &geometry.buffer.buffer, &bufferOffset);
+        vkCmdBindIndexBuffer(commands, geometry.buffer.buffer, mesh.vertices.size() * sizeof(ReliefVertex),
+                             VK_INDEX_TYPE_UINT32);
+        vkCmdPushConstants(commands, reliefLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(transform), &transform);
+        vkCmdDrawIndexed(commands, static_cast<std::uint32_t>(mesh.indices.size()), 1, 0, 0, 0);
+    }
+    return visibleRelief_.size();
 }
 
 void Renderer::Impl::selectTiles(View view, int width, int height) {
@@ -1403,26 +1643,47 @@ void Renderer::Impl::recordRaster(VkCommandBuffer commands, View view, ViewBasis
 
 std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t image, View view,
                                         int width, int height) const {
-    const VkClearValue clear{{{clearChannel(background_ & 0xffU, format_),
-                               clearChannel((background_ >> 8) & 0xffU, format_),
-                               clearChannel((background_ >> 16) & 0xffU, format_), 1.0F}}};
+    const bool multisampled = samples_ != VK_SAMPLE_COUNT_1_BIT;
+    const bool hasDepth = depthFormat_ != VK_FORMAT_UNDEFINED;
+    std::array<VkClearValue, 3> clear{};
+    clear[0].color = {{clearChannel(background_ & 0xffU, format_),
+                       clearChannel((background_ >> 8) & 0xffU, format_),
+                       clearChannel((background_ >> 16) & 0xffU, format_), 1.0F}};
+    if (hasDepth) clear[multisampled ? 2 : 1].depthStencil = {1.0F, 0};
     auto render = vkInfo<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
     render.renderPass = renderPass_;
     render.framebuffer = images_[image].framebuffer;
     render.renderArea = {{0, 0}, extent_};
-    render.clearValueCount = 1;
-    render.pClearValues = &clear;
+    render.clearValueCount = hasDepth ? 2U + multisampled : 1U;
+    render.pClearValues = clear.data();
     vkCmdBeginRenderPass(commands, &render, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-    vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                            0, 1, &symbolTexture_->descriptor, 0, nullptr);
     const VkViewport viewport{0, 0, static_cast<float>(extent_.width), static_cast<float>(extent_.height), 0, 1};
     vkCmdSetViewport(commands, 0, 1, &viewport);
     vkCmdSetScissor(commands, 0, 1, &render.renderArea);
 
+    const auto basis = viewBasis(view);
+    auto draws = recordNative(commands, view, basis, width, height, pipeline_);
+    if (usesRelief(view)) {
+        const auto reliefDraws = recordRelief(commands, view, basis, width, height);
+        if (reliefDraws) {
+            // Restore symbols and strokes where relief replaced the background.
+            // The depth mask keeps the original rendering everywhere else.
+            draws += reliefDraws + recordNative(commands, view, basis, width, height, reliefOverlayPipeline_);
+        }
+    } else {
+        recordRaster(commands, view, basis, width, height);
+    }
+    vkCmdEndRenderPass(commands);
+    return draws;
+}
+
+std::size_t Renderer::Impl::recordNative(VkCommandBuffer commands, View view, ViewBasis basis, int width, int height,
+                                        VkPipeline pipeline) const {
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                            0, 1, &symbolTexture_->descriptor, 0, nullptr);
     const double scaleX = 2.0 / (width * view.metersPerPixel);
     const double scaleY = -2.0 / (height * view.metersPerPixel);
-    const auto basis = viewBasis(view);
     const auto oriented = view.rotation != 0.0 || view.tilt != 0.0 ? 1U : 0U;
     const VkDeviceSize bufferOffset{};
     const Page* boundPage{};
@@ -1459,8 +1720,6 @@ std::size_t Renderer::Impl::recordChart(VkCommandBuffer commands, std::uint32_t 
         vkCmdDraw(commands, count, 1, draw.geometry.firstVertex, 0);
         ++drawCount;
     }
-    recordRaster(commands, view, basis, width, height);
-    vkCmdEndRenderPass(commands);
     return drawCount;
 }
 
@@ -1564,6 +1823,13 @@ bool Renderer::Impl::draw(View view) {
         (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED)) {
         return false;
     }
+    const bool needRelief = usesRelief(view) && !reliefGeometry_.empty();
+    if (!reliefEnabled_ && needRelief) {
+        reliefEnabled_ = true;
+        swapchainDirty_ = true;
+    } else if (swapchainDirty_) {
+        reliefEnabled_ = needRelief;
+    }
     if (swapchainDirty_ && !recreateSwapchain(drawableWidth, drawableHeight)) {
         return false;
     }
@@ -1600,6 +1866,7 @@ bool Renderer::Impl::draw(View view) {
     const auto acquiredAt = Clock::now();
     selectTiles(view, width, height);
     prepareGeometry();
+    prepareRelief(view, width, height);
     const auto geometryAt = Clock::now();
     check(vkResetCommandBuffer(frame.commands, 0), "Vulkan command buffer reset");
     auto begin = vkInfo<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
@@ -1686,6 +1953,10 @@ Renderer::~Renderer() = default;
 void Renderer::addChart(const Chart& chart) { impl_->addChart(chart); }
 
 void Renderer::removeChart(const Chart& chart) { impl_->removeChart(chart); }
+
+void Renderer::setRelief(std::vector<std::shared_ptr<const ReliefMesh>> meshes) {
+    impl_->setRelief(std::move(meshes));
+}
 
 void Renderer::setRaster(const Raster& raster) { impl_->setRaster(raster); }
 

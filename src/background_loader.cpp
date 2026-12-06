@@ -58,8 +58,14 @@ void BackgroundLoader::requestViewport(NoaaViewport viewport) {
     constexpr auto settle = std::chrono::milliseconds(220);
     viewport_ = {viewport, std::chrono::steady_clock::now() + settle};
     viewportPending_ = true;
+    busy_ = true;
     viewportStop_.request_stop();
     changed_.notify_one();
+}
+
+bool BackgroundLoader::busy() const {
+    const std::lock_guard lock(mutex_);
+    return busy_;
 }
 
 void BackgroundLoader::wake() {
@@ -132,6 +138,10 @@ void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
         initialError = failure.what();
     }
     if (stop.stop_requested()) return;
+    {
+        const std::lock_guard lock(mutex_);
+        busy_ = viewportPending_;
+    }
     finish(std::move(initialError));
     if (!followViewport_) return;
 
@@ -202,6 +212,10 @@ void BackgroundLoader::load(ChartSources sources, std::stop_token stop) {
             }
         }
         lock.lock();
+        if (!viewportPending_) {
+            busy_ = false;
+            wake();
+        }
     }
 }
 
