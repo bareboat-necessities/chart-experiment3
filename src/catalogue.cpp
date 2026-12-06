@@ -1,5 +1,6 @@
 #include "catalogue.hpp"
 #include "enc_signals.hpp"
+#include "enc_text.hpp"
 #include "noaa.hpp"
 
 #include EXPERIMENT2_ENC_HEADER
@@ -73,10 +74,11 @@ public:
         return {origin_.x + x * stretch_, origin_.y + y * stretch_};
     }
 
-    void triangle(const std::array<Vertex, 3>& vertices, std::uint32_t order) {
+    void triangle(const std::array<Vertex, 3>& vertices, std::uint32_t order, bool reliefArea = false) {
         checkStop(stop_);
         const Point anchor = world(vertices[0].x, vertices[0].y);
         auto& batch = tile(anchor, order, 0);
+        const auto first = static_cast<std::uint32_t>(batch.vertices.size());
         for (auto vertex : vertices) {
             const auto position = world(vertex.x, vertex.y);
             batch.bounds.include(position);
@@ -84,9 +86,10 @@ public:
             vertex.y = static_cast<float>(position.y - batch.origin.y);
             batch.vertices.push_back(vertex);
         }
+        if (reliefArea) batch.markRelief(ReliefKind::area, first);
     }
 
-    void geometry(const std::array<Vertex, 3>& vertices) {
+    void geometry(const std::array<Vertex, 3>& vertices, bool reliefArea = false) {
         const auto color = vertices.front().rgba;
         const bool uniform = std::ranges::all_of(vertices, [=](const Vertex& vertex) {
             return vertex.rgba == color;
@@ -98,7 +101,7 @@ public:
             ++paintOrder_;
         }
         geometryColor_ = uniform ? std::optional{color} : std::nullopt;
-        triangle(vertices, paintOrder_);
+        triangle(vertices, paintOrder_, reliefArea);
     }
 
     void line(const ChartVertex& a, const ChartVertex& b) {
@@ -116,12 +119,13 @@ public:
         geometry({third, second, fourth});
     }
 
-    void symbol(const SymbolInstance& symbol) {
+    void symbol(const SymbolInstance& symbol, std::optional<ReliefKind> relief) {
         checkStop(stop_);
         const auto position = world(symbol.x, symbol.y);
         const auto cutoff = symbol.max_scale > 0
             ? static_cast<float>(symbol.max_scale * metresPerReferencePixel * stretch_) : 0;
         auto& batch = tile(position, std::numeric_limits<std::uint32_t>::max(), cutoff);
+        const auto first = static_cast<std::uint32_t>(batch.vertices.size());
         const auto localX = static_cast<float>(position.x - batch.origin.x);
         const auto localY = static_cast<float>(position.y - batch.origin.y);
         const auto cosine = std::cos(symbol.rotation);
@@ -154,6 +158,7 @@ public:
             add(1, 0);
             add(1, 1);
         }
+        if (relief) batch.markRelief(*relief, first);
     }
 
     void publish(ChartBounds bounds) {
@@ -264,7 +269,7 @@ private:
                     }
                     vertices[p] = {static_cast<float>(x), static_cast<float>(y), 0, 0, tint};
                 }
-                tiles.triangle(vertices, 0);
+                tiles.triangle(vertices, 0, true);
             }
         } else if (kind == GEOS_MULTIPOLYGON || kind == GEOS_GEOMETRYCOLLECTION) {
             for (int i = 0; i < GEOSGetNumGeometries_r(context_, shape); ++i) {
@@ -325,6 +330,41 @@ void addFogLabels(EncScene& scene) {
                         std::make_move_iterator(labels.end()));
 }
 
+struct ReliefAnchor {
+    bool geographic{};
+    bool otherText{};
+    bool buoy{};
+    unsigned topmarkSupports{};
+    bool bodyMarked{};
+    bool topmarkMarked{};
+};
+
+std::map<std::pair<float, float>, ReliefAnchor> reliefAnchors(const EncScene& scene) {
+    std::map<std::pair<float, float>, ReliefAnchor> anchors;
+    for (const auto& point : scene.points) {
+        if (point.motif) continue;
+        const auto field = [&](std::string_view name) -> std::string_view {
+            const auto found = std::ranges::find(point.attributes, name,
+                                                 &std::pair<std::string, std::string>::first);
+            return found == point.attributes.end() ? std::string_view{} : std::string_view{found->second};
+        };
+        const auto placeClass = field("ENC_PLACE_CLASS");
+        const bool geographic = placeClass.empty()
+            ? reliefGeographicClass(point.acronym) && (!field("OBJNAM").empty() || !field("NOBJNM").empty())
+            : reliefGeographicClass(placeClass) && !field("ENC_PLACE_NAME").empty();
+        auto& anchor = anchors[{point.x, point.y}];
+        anchor.geographic |= geographic;
+        // The shared portrayal returns flattened sprites. If unlike text
+        // sources share an anchor, omit the label rather than show an aid code.
+        anchor.otherText |= !geographic;
+        const bool buoy = point.acronym.starts_with("BOY") ||
+                          (point.acronym == "MORFAC" && field("CATMOR") == "7");
+        anchor.buoy |= buoy;
+        anchor.topmarkSupports += buoy || point.acronym.starts_with("BCN") || point.acronym == "LITFLT";
+    }
+    return anchors;
+}
+
 } // namespace
 
 struct CatalogueCompiler::Impl {
@@ -335,12 +375,20 @@ struct CatalogueCompiler::Impl {
               std::move(engine.image.rgba), engine.image.width, engine.image.height, engine.colors.color("NODTA")})) {
         for (const auto& [name, symbol] : engine.symbols) {
             if (name.starts_with("$G_") || name.starts_with("$M_")) labels.emplace(symbol.u0, symbol.v0);
+            if (name.starts_with("BOY")) buoyBodies.emplace(symbol.u0, symbol.v0);
+            if (name.starts_with("TOPMAR")) topmarks.emplace(symbol.u0, symbol.v0);
+        }
+        for (const auto* name : {"LANDA", "LANDF", "DEPIT", "DEPVS", "DEPMS", "DEPMD", "DEPDW"}) {
+            if (const auto fill = engine.colors.color(name)) reliefFills.insert(fill);
         }
     }
 
     PortrayalAtlas engine;
     std::shared_ptr<const SymbolAtlas> pixels;
     std::set<std::pair<float, float>> labels;
+    std::set<std::pair<float, float>> buoyBodies;
+    std::set<std::pair<float, float>> topmarks;
+    std::set<std::uint32_t> reliefFills;
 };
 
 CatalogueCompiler::CatalogueCompiler(const std::filesystem::path& cacheDirectory,
@@ -371,6 +419,8 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
         addFogLabels(scene);
     }
     if (!portrayal.showSoundings) scene.soundings.clear();
+    auto anchors = reliefAnchors(scene);
+    const auto baseTriangles = scene.triangles.size();
     std::vector<SymbolInstance> symbols;
     const auto stats = portray(scene, impl_->engine, symbols, settings, settings.chart_one);
     checkStop(stop);
@@ -390,18 +440,42 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
             const auto& point = scene.triangles[i + j];
             return Vertex{point.x, point.y, 0, 0, point.color};
         };
-        tiles.geometry({vertex(0), vertex(1), vertex(2)});
+        const std::array triangle{vertex(0), vertex(1), vertex(2)};
+        // Keep the ordinary land and water background where relief has gaps.
+        // Point portrayal appends light sectors and other marks to the scene.
+        const bool reliefArea = i < baseTriangles && std::ranges::all_of(triangle, [&](const auto& point) {
+            return impl_->reliefFills.contains(point.rgba);
+        });
+        tiles.geometry(triangle, reliefArea);
     }
     for (std::size_t i = 0; i + 1 < scene.lines.size(); i += 2) {
         tiles.line(scene.lines[i], scene.lines[i + 1]);
     }
     for (auto& symbol : symbols) {
-        if (portrayal.labelScale != 100 && impl_->labels.contains({symbol.u0, symbol.v0})) {
+        const auto glyph = std::pair{symbol.u0, symbol.v0};
+        const bool text = impl_->labels.contains(glyph);
+        if (portrayal.labelScale != 100 && text) {
             if (portrayal.labelScale == 0) continue;
             const auto original = symbol.max_scale > 0 ? symbol.max_scale : static_cast<float>(result.compilationScale);
             symbol.max_scale = original * (static_cast<float>(portrayal.labelScale) / 100.0F);
         }
-        tiles.symbol(symbol);
+        std::optional<ReliefKind> relief;
+        if (const auto anchor = anchors.find({symbol.x, symbol.y}); anchor != anchors.end()) {
+            auto& candidate = anchor->second;
+            if (text && candidate.geographic && !candidate.otherText) {
+                relief = ReliefKind::geographicLabel;
+            } else if (candidate.buoy && !candidate.bodyMarked && impl_->buoyBodies.contains(glyph)) {
+                candidate.bodyMarked = true;
+                relief = ReliefKind::buoy;
+            } else if (candidate.buoy && candidate.topmarkSupports == 1 && !candidate.topmarkMarked &&
+                       impl_->topmarks.contains(glyph)) {
+                // The shared engine lays out one body per record. Keep an
+                // optional topmark only when its support is unambiguous.
+                candidate.topmarkMarked = true;
+                relief = ReliefKind::buoy;
+            }
+        }
+        tiles.symbol(symbol, relief);
     }
     tiles.publish(scene.bounds);
     if (result.tiles.empty()) {

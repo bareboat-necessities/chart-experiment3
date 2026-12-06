@@ -132,6 +132,8 @@ jobs:
             2>&1 | tee "$work_dir/vulkan-reduced.log"
           grep -Fq 'msaa_peak_mib=0 ' "$work_dir/vulkan-reduced.log"
           grep -Fq ' and 0 soundings (' "$work_dir/vulkan-reduced.log"
+          timeout 60s xvfb-run -a -s '-screen 0 1280x800x24 -noreset' \
+            build/relief-render-tests "$cache" 2>&1 | tee "$work_dir/vulkan-relief.log"
           if grep -Eq 'Validation Error|VUID-[^ ]+|SYNC-HAZARD' "$work_dir/"*.log; then
             exit 1
           fi

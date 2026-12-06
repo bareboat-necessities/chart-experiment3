@@ -28,6 +28,7 @@ struct TextRun {
 };
 
 std::optional<EncLabel> encLabel(std::string_view layer, const OGRFeature& feature);
+bool reliefGeographicClass(std::string_view layer);
 std::vector<TextRun> rasterizeEncLabel(std::string_view text);
 
 } // namespace chart

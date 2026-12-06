@@ -89,9 +89,11 @@ Use `--rotation DEGREES` for the initial clockwise chart angle and `--tilt DEGRE
 
 ## Shaded terrain and sea floor
 
-Tilt past 60° to see three-dimensional shaded relief. The Vulkan view uses Experiment 1’s terrain lighting, raster sampler, and sea-floor mesh builder. NOAA ETOPO 2022 provides land and sea-floor heights. USGS 3DEP adds finer land elevations where available, and cached NOAA harbor and berthing cells can refine the sea floor with ENC depths. The relief can combine elevations from different vertical datums. Charted soundings, hazards, and navigation marks still use the ENC data. [NOAA ETOPO 2022](https://www.ncei.noaa.gov/products/etopo-global-relief-model) · [USGS 3DEP](https://www.usgs.gov/3d-elevation-program)
+Tilt past 60° to see three-dimensional shaded relief. The relief view keeps selected names of places such as islands, harbors, and channels. At 4 ground metres per pixel or closer, it shows buoys that fit around other buoys and the selected names. Return to 60° or lower to display soundings, navigation lines, lights, and the full chart symbology.
 
-The relief queue downloads tiles for the visible view first, then nearby tiles by distance within `--prefetch-nm`. ENC loading and prefetch take priority. Each relief host has one active transfer at a time. Downloaded elevation grids and prepared ENC bathymetry are cached for offline use. The native ENC chart remains visible while relief data loads. The optional NOAA raster portrayal applies through 60°.
+The Vulkan view uses Experiment 1’s terrain lighting, raster sampler, and sea-floor mesh builder. Land elevation is exaggerated 2× and depth 12×. The renderer limits vertical displacement when necessary to keep steep relief in view. NOAA ETOPO 2022 provides land and sea-floor heights. USGS 3DEP adds finer land elevations where available, and cached NOAA harbor and berthing cells can refine the sea floor with ENC depths. The relief can combine elevations from different vertical datums. [NOAA ETOPO 2022](https://www.ncei.noaa.gov/products/etopo-global-relief-model) · [USGS 3DEP](https://www.usgs.gov/3d-elevation-program)
+
+The relief queue downloads tiles for the visible view first, then nearby tiles by distance within `--prefetch-nm`. ENC loading and prefetch take priority. Each relief host has one active transfer at a time. Downloaded elevation grids and prepared ENC bathymetry are cached for offline use. The ENC land and water fills cover gaps in the relief. The optional NOAA raster portrayal applies through 60°.
 
 ```sh
 chartplotter --cell US5BOSCD --rotation 35 --tilt 75

@@ -15,26 +15,27 @@ layout(push_constant) uniform Transform {
     float depthScale;
     float groundToMercator;
     float heightLimit;
+    float landExaggeration;
+    float depthExaggeration;
 } frame;
 
 void main() {
     // Experiment 1 exaggerates seabed heights separately from land. Scale
     // heights into the horizontally stretched Mercator coordinates as well.
-    float depth = max(0.0, -position.z);
-    float tail = exp(-max(0.0, depth - 40.0) / 100.0);
-    float exaggeration = position.z < 0.0 ? 1.0 + 11.0 * tail : 1.0;
-    float boost = 11.0 * (min(40.0, depth) + 100.0 * (1.0 - tail));
-    float rawHeight = (position.z - boost) * frame.groundToMercator;
-    // Compress large displacements continuously so the sea floor remains in
-    // view at close zoom, even when well below the camera's sea-level anchor.
-    float compression = frame.heightLimit / (frame.heightLimit + abs(rawHeight));
-    float height = rawHeight * compression;
+    float exaggeration = position.z < 0.0 ? frame.depthExaggeration : frame.landExaggeration;
+    float heightScale = exaggeration * frame.groundToMercator;
+    float rawHeight = position.z * heightScale;
+    // Keep small features at their full height. Compress extreme displacement
+    // near the viewport limit without flattening the relief lighting.
+    float linearLimit = frame.heightLimit * 0.5;
+    float excess = max(abs(rawHeight) - linearLimit, 0.0);
+    float height = sign(rawHeight) * (min(abs(rawHeight), linearLimit) +
+        linearLimit * (1.0 - exp(-excess / linearLimit)));
     vec2 relative = frame.origin + position.xy;
     float forward = dot(relative, frame.forward);
     vec2 projected = vec2(dot(relative, frame.right), forward * frame.cosine + height * frame.sine);
     float cameraDepth = forward * frame.sine - height * frame.cosine;
     gl_Position = vec4(projected * frame.worldToClip, 0.5 + cameraDepth * frame.depthScale, 1.0);
-    float heightSlope = exaggeration * frame.groundToMercator * compression * compression;
-    reliefNormal = vec3(normal.xy, normal.z / max(0.0001, heightSlope));
+    reliefNormal = vec3(normal.xy, normal.z / heightScale);
     elevation = position.z;
 }

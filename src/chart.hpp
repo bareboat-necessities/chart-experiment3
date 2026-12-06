@@ -76,6 +76,14 @@ constexpr std::uint32_t color(unsigned r, unsigned g, unsigned b, unsigned a = 2
     return (a << 24U) | (b << 16U) | (g << 8U) | r;
 }
 
+enum class ReliefKind : std::uint8_t { area, geographicLabel, buoy };
+
+struct ReliefRange {
+    ReliefKind kind;
+    std::uint32_t firstVertex;
+    std::uint32_t vertexCount;
+};
+
 // A tile is a contiguous batch of triangles with a shared local origin, paint
 // order and zoom threshold. Paint orders increase from background to foreground.
 struct Tile {
@@ -84,6 +92,25 @@ struct Tile {
     std::uint32_t order{};
     float maxMetersPerPixel{}; // Zero means visible at every zoom.
     std::vector<Vertex> vertices;
+    // Ordered, disjoint subsets of the existing triangles. Point ranges
+    // share an anchor and leave the ordinary chart's vertex order intact.
+    std::vector<ReliefRange> reliefRanges{};
+
+    void markRelief(ReliefKind kind, std::uint32_t first) {
+        const auto count = static_cast<std::uint32_t>(vertices.size()) - first;
+        if (count == 0) return;
+        if (!reliefRanges.empty()) {
+            auto& previous = reliefRanges.back();
+            if (previous.kind == kind && previous.firstVertex + previous.vertexCount == first &&
+                (kind == ReliefKind::area ||
+                 (vertices[previous.firstVertex].x == vertices[first].x &&
+                  vertices[previous.firstVertex].y == vertices[first].y))) {
+                previous.vertexCount += count;
+                return;
+            }
+        }
+        reliefRanges.push_back({kind, first, count});
+    }
 };
 
 struct SymbolAtlas {

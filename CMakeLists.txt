@@ -76,13 +76,15 @@ set_source_files_properties(src/catalogue.cpp PROPERTIES COMPILE_DEFINITIONS
 target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA PkgConfig::CATALOGUE OpenSSL::Crypto Threads::Threads ZLIB::ZLIB)
 
 # Bump the mesh generation when the stored format, projection or portrayal changes.
-set(CACHE_VERSION "s57-catalogue-1-${PORTRAYAL_REVISION}")
+set(CACHE_VERSION "s57-catalogue-2-${PORTRAYAL_REVISION}")
 target_compile_definitions(chart-data PRIVATE "CHART_CACHE_VERSION=\"${CACHE_VERSION}\"")
 
-add_executable(chartplotter
-    src/main.cpp src/background_loader.cpp src/noaa_view_loader.cpp src/renderer.cpp ${SHADER_HEADERS})
-target_include_directories(chartplotter PRIVATE "${SHADER_DIR}")
-target_link_libraries(chartplotter PRIVATE chart-data Threads::Threads Vulkan::Vulkan PkgConfig::SDL)
+add_library(chart-renderer STATIC src/renderer.cpp ${SHADER_HEADERS})
+target_include_directories(chart-renderer PRIVATE "${SHADER_DIR}")
+target_link_libraries(chart-renderer PUBLIC chart-data Threads::Threads Vulkan::Vulkan PkgConfig::SDL)
+
+add_executable(chartplotter src/main.cpp src/background_loader.cpp src/noaa_view_loader.cpp)
+target_link_libraries(chartplotter PRIVATE chart-renderer)
 
 install(TARGETS chartplotter RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 
@@ -106,4 +108,6 @@ if(BUILD_TESTING)
     add_executable(relief-tests tests/relief_tests.cpp)
     target_link_libraries(relief-tests PRIVATE chart-data PkgConfig::CHART_DATA)
     add_test(NAME relief-tests COMMAND relief-tests)
+    add_executable(relief-render-tests tests/relief_render_tests.cpp)
+    target_link_libraries(relief-render-tests PRIVATE chart-renderer)
 endif()
