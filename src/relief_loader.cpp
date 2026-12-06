@@ -33,7 +33,11 @@ constexpr double earthRadius = 6371008.8;
 constexpr std::size_t maxVisible = 24;
 
 int meshIntervals(ReliefTile tile) {
-    return tile.zoom >= 13 ? 128 : 96;
+    // Keep the interior grid proportional to the detail visible at this
+    // scale. ENC rings and observations refine it independently.
+    if (tile.zoom >= 17) return 128;
+    if (tile.zoom >= 14) return 96;
+    return 64;
 }
 
 using EncReliefKey = std::tuple<std::string, fs::path, std::optional<std::size_t>, std::string>;
