@@ -250,6 +250,8 @@ void BackgroundLoader::load(PreparationPool& preparation, ChartSources sources, 
         });
 
         lock.lock();
+        // A request that arrived during selection replaces this one.
+        if (*viewport_ != view) continue;
         if (needsNetwork && changed_.wait_until(lock, stop, view.requested + networkSettle,
                                                 [&] { return *viewport_ != view; })) {
             continue;

@@ -215,10 +215,13 @@ private:
 };
 
 struct StagedNoaaCell {
+    // A conditional refresh returns the cached archive if NOAA has not
+    // changed it. Replacing a damaged archive downloads it whole.
     StagedNoaaCell(const fs::path& directory, const std::string& id, std::shared_ptr<CacheLock> held,
-                   std::stop_token stop)
+                   std::stop_token stop, bool conditional)
         : lock(std::move(held)), temporary(directory),
-          archive(downloadNoaaCell(id, temporary.path(), true, stop, directory / (id + ".zip"))) {}
+          archive(downloadNoaaCell(id, temporary.path(), true, stop,
+                                   conditional ? directory / (id + ".zip") : fs::path{})) {}
 
     std::shared_ptr<CacheLock> lock;
     TemporaryDirectory temporary;
@@ -277,6 +280,7 @@ private:
         for (;;) {
             std::size_t index;
             bool refresh = refresh_;
+            bool replace = false;
             {
                 std::unique_lock lock(mutex_);
                 if (!changed_.wait(lock, token, [&] { return !retries_.empty() || next_ < limit_; })) return;
@@ -287,6 +291,7 @@ private:
                     index = retries_.front();
                     retries_.pop_front();
                     refresh = true;
+                    replace = true;
                 }
             }
             DownloadResult result;
@@ -302,12 +307,20 @@ private:
             try {
                 const auto& cell = cells_[index];
                 const auto saved = directory_ / (cell + ".zip");
-                auto lock = std::make_shared<CacheLock>(saved.string() + ".lock", token);
+                // Leaving the view stops this cell's transfer as well as the
+                // batch's. A stopped transfer resumes from its partial file.
+                std::stop_source either;
+                const std::stop_callback batchStop(token, [&either] { either.request_stop(); });
+                std::optional<std::stop_callback<std::function<void()>>> cellStop;
+                if (skip_) cellStop.emplace(skip_->token(cell), [&either] { either.request_stop(); });
+                const auto cellToken = either.get_token();
+                auto lock = std::make_shared<CacheLock>(saved.string() + ".lock", cellToken);
                 if (refresh && fs::is_regular_file(saved)) {
-                    result.staged = std::make_shared<StagedNoaaCell>(directory_, cell, std::move(lock), token);
+                    result.staged = std::make_shared<StagedNoaaCell>(directory_, cell, std::move(lock), cellToken,
+                                                                     !replace);
                 } else {
                     // Keep the first validated download if movement cancels preparation.
-                    downloadNoaaCell(cell, directory_, false, token);
+                    downloadNoaaCell(cell, directory_, false, cellToken);
                 }
             } catch (...) {
                 result.error = std::current_exception();

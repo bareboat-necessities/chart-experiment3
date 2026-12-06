@@ -864,7 +864,13 @@ private:
                                           : fs::path{};
                     auto stored = file.empty() ? std::nullopt : readReliefMesh(file);
                     auto result = stored ? std::move(*stored) : buildMesh(tile.id, input, token);
-                    if (!stored && !file.empty() && !token.stop_requested()) writeReliefMesh(file, result);
+                    if (!stored && !file.empty() && !token.stop_requested()) {
+                        try {
+                            writeReliefMesh(file, result);
+                        } catch (const std::exception&) {
+                            // The mesh cache is optional; keep the mesh that was built.
+                        }
+                    }
                     if (!result.indices.empty() || !result.shorelines.empty()) {
                         mesh = std::make_shared<ReliefMesh>(std::move(result));
                     }

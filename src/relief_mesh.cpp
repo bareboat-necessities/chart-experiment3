@@ -23,6 +23,7 @@
 #include <functional>
 #include <cmath>
 #include <ogr_spatialref.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <thread>
 
@@ -90,12 +91,23 @@ const OGRSpatialReference& spatialReference(int epsg) {
     return found->second;
 }
 
+std::string fileIdentity(const fs::path& path) {
+    struct stat status{};
+    if (::stat(path.c_str(), &status) != 0) {
+        throw std::runtime_error("Cannot read NOAA NetCDF relief grid " + path.string());
+    }
+    return std::to_string(status.st_size) + "-" + std::to_string(status.st_mtim.tv_sec) + "." +
+           std::to_string(status.st_mtim.tv_nsec);
+}
+
 // Experiment 1 samples GeoTIFF or HGT. ERDDAP serves signed NOAA elevation
 // samples in NetCDF, so copy the numeric band and georeference it. The copy
-// is kept beside the download and reused until the download is replaced,
-// instead of being converted again for every mesh built from it.
+// is kept beside the download, named by the download's size and modification
+// time, and reused until the download is replaced, instead of being converted
+// again for every mesh built from it.
 fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::stop_token stop) {
     registerGdalDrivers();
+    const auto identity = fileIdentity(source);
     constexpr std::array<const char*, 2> drivers{"netCDF", nullptr};
     Dataset input(static_cast<GDALDataset*>(GDALOpenEx(source.c_str(), GDAL_OF_RASTER,
                   drivers.data(), nullptr, nullptr)), &GDALClose);
@@ -109,12 +121,12 @@ fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::st
     const bool geographic = !input->GetSpatialRef() || input->GetSpatialRef()->IsGeographic();
     if (geographic) alignEtopoGrid(*input, transform, targetLongitude);
 
-    // The world copy chosen for the target selects the converted file.
+    // The world copy chosen for the target also selects the converted file.
+    const auto suffix = ".x" + std::to_string(std::llround(transform[0] * 1e6)) + ".tif";
     auto output = source;
-    output += ".x" + std::to_string(std::llround(transform[0] * 1e6)) + ".tif";
+    output += "." + identity + suffix;
     std::error_code error;
-    const auto converted = fs::last_write_time(output, error);
-    if (!error && converted >= fs::last_write_time(source)) return output;
+    if (fs::is_regular_file(output, error)) return output;
 
     auto partial = output;
     partial += ".partial-" + std::to_string(::getpid()) + "-" +
@@ -146,11 +158,32 @@ fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::st
             discard();
             throw std::runtime_error("Cannot georeference NOAA NetCDF relief grid " + source.string());
         }
+        // GDAL reports write failures while it closes the dataset.
+        CPLErrorReset();
+        raster.reset();
+        if (CPLGetLastErrorType() >= CE_Failure) {
+            discard();
+            throw std::runtime_error("Cannot write the converted relief grid " + output.string());
+        }
+    }
+    if (fileIdentity(source) != identity) {
+        discard();
+        throw std::runtime_error("NOAA NetCDF relief grid changed while converting " + source.string());
     }
     fs::rename(partial, output, error);
     if (error) {
         discard();
         throw std::runtime_error("Cannot store the converted relief grid " + output.string());
+    }
+    // Remove conversions of earlier downloads of this grid.
+    const auto prefix = source.filename().string() + ".";
+    for (const auto& entry : fs::directory_iterator(source.parent_path(), error)) {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with(prefix) && name.ends_with(suffix) && entry.path() != output &&
+            name.find(".partial-") == std::string::npos) {
+            std::error_code ignored;
+            fs::remove(entry.path(), ignored);
+        }
     }
     return output;
 }

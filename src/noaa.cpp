@@ -389,8 +389,10 @@ fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refre
     try {
         fetch();
     } catch (...) {
-        if (options.resumeFrom == 0 || stop.stop_requested()) throw;
-        // The server could not continue this version; start again.
+        // A transport failure keeps the bytes received so far for the next
+        // attempt. Start again only when the server answered without
+        // continuing the stored version.
+        if (options.resumeFrom == 0 || stop.stop_requested() || result.status == 0 || result.status == 206) throw;
         discardPart();
         options.resumeFrom = 0;
         options.ifRange.clear();
@@ -433,14 +435,23 @@ void commitNoaaCell(const fs::path& staged, const fs::path& saved) {
 bool downloadNoaaCatalogXml(const fs::path& destination, std::stop_token stop, const fs::path& current) {
     FetchOptions options;
     if (!current.empty() && fs::is_regular_file(current)) options.unless = readValidator(validatorFile(current));
+    // Receive into a separate file, so an unchanged catalog leaves destination as it was.
+    auto incoming = destination;
+    incoming += ".download";
+    std::error_code error;
     FetchResult result;
-    fetchNoaa("https://www.charts.noaa.gov/ENCs/ENCProdCat_19115.xml", destination, maxCatalogBytes, stop, options,
-              result);
+    try {
+        fetchNoaa("https://www.charts.noaa.gov/ENCs/ENCProdCat_19115.xml", incoming, maxCatalogBytes, stop, options,
+                  result);
+    } catch (...) {
+        fs::remove(incoming, error);
+        throw;
+    }
     if (result.status == 304) {
-        std::error_code error;
-        fs::remove(destination, error);
+        fs::remove(incoming, error);
         return false;
     }
+    fs::rename(incoming, destination);
     writeValidator(validatorFile(destination), result.validator);
     return true;
 }

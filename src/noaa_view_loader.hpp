@@ -38,6 +38,7 @@ private:
         std::uint32_t height;
         std::uint64_t id;
         std::chrono::steady_clock::time_point due;
+        bool failed{}; // Completed without an image.
     };
 
     void run(std::stop_token stop);
