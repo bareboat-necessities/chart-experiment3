@@ -340,6 +340,13 @@ void testCoastalSurface(const std::filesystem::path& cache) {
     expectSurface(mesh, controls[0].position, Material::water, -3.26F, -3.24F);
     expectSurface(mesh, controls[1].position, Material::water, 0.74F, 0.76F);
     expectSurface(mesh, controls[2].position, Material::land, -0.001F, 12.01F);
+
+    const std::array partialMasks{chart::ReliefSurfaceMask{{}, waterWkb}};
+    const auto partial = chart::prepareReliefMesh(tile, sources, 40, {}, {}, shorelines, partialMasks);
+    for (int x = 20; x <= 185; x += 5) {
+        const double y = west.y + (x - west.x) * (east.y - west.y) / (east.x - west.x);
+        expectSurface(partial, {static_cast<double>(x), y}, {}, -0.04F, 0.04F);
+    }
 }
 
 void testEnrichedRelief(const std::filesystem::path& cache) {

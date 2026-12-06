@@ -504,16 +504,24 @@ public:
         if (!measurements_.empty() || !coastVertices_.empty()) updateNormals(stop);
     }
 
-    void pinShorelines(std::span<const ReliefContourSegment> shorelines, std::stop_token stop) {
+    void pinShorelines(std::span<const ReliefContourSegment> shorelines, const ReliefCoast& coast,
+                       std::stop_token stop) {
+        const double coastMargin = grid_.step * 0.5;
         for (const auto& segment : shorelines) {
             if (stop.stop_requested()) return;
             const auto line = clippedLine(segment, mesh_.origin, half_);
             if (!line) continue;
             const auto [start, end] = *line;
+            const Point middle{(start.x + end.x) * 0.5, (start.y + end.y) * 0.5};
+            const double halfLength = std::hypot(end.x - middle.x, end.y - middle.y);
+            if (coast.shorelineDistance(middle, coastMargin) + halfLength < coastMargin) continue;
+
             const auto pin = [&](double fraction) {
-                const Point point{mesh_.origin.x + std::lerp(start.x, end.x, fraction),
-                                  mesh_.origin.y + std::lerp(start.y, end.y, fraction)};
-                add({point, 0, ReliefControlKind::depth}, true);
+                const Point point{std::lerp(start.x, end.x, fraction), std::lerp(start.y, end.y, fraction)};
+                // The polygon surface already meets at zero near a shared
+                // coast. A nearby parallel line would cut a second trench.
+                if (coast.shorelineDistance(point, coastMargin) < coastMargin) return;
+                add({{mesh_.origin.x + point.x, mesh_.origin.y + point.y}, 0, ReliefControlKind::depth}, true);
             };
 
             // Split the end faces first. Each remaining stretch cuts through
@@ -816,7 +824,7 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
         if (stop.stop_requested()) return {};
         surface.add(control);
     }
-    if (coast.empty()) surface.pinShorelines(shorelines, stop);
+    surface.pinShorelines(shorelines, coast, stop);
     surface.triangulate(stop);
     if (stop.stop_requested()) return {};
     if (mesh.indices.empty()) return shorelineWithoutSurface(tile, shorelines, stop);
