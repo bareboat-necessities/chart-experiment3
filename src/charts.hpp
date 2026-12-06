@@ -42,7 +42,7 @@ std::filesystem::path defaultCacheDirectory();
 // loose cell. The fingerprint lets relief reject edits made after chart load.
 std::vector<std::filesystem::path> encSourceFiles(const EncSource& source);
 // With a cache directory, digests are remembered by file identity (device,
-// inode, size, modification time), so unchanged files are not read again.
+// inode, size, modification and change times), so unchanged files are not read again.
 std::string encSourcesFingerprint(const std::vector<std::filesystem::path>& paths,
                                   std::stop_token stop, std::string_view context = {},
                                   const std::filesystem::path& cacheDirectory = {});

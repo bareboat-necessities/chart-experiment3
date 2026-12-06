@@ -389,21 +389,25 @@ std::string hashSources(const std::vector<fs::path>& paths, std::stop_token stop
 }
 
 // Identity of the inputs as the file system reports it. Equal identities mean
-// the files were not rewritten, so their stored digest still applies.
+// the files were not rewritten, so their stored digest still applies. The
+// change time catches rewrites that restore the modification time; a rename
+// also updates it, which costs one extra hash after a download is committed.
 std::optional<std::string> sourceIdentity(const std::vector<fs::path>& paths, std::string_view context) {
-    std::string identity = "sources-v1\n";
+    std::string identity = "sources-v2\n";
     identity += context;
+    const auto nanoseconds = [](const timespec& time) {
+        return static_cast<unsigned long long>(static_cast<long long>(time.tv_sec) * 1'000'000'000LL + time.tv_nsec);
+    };
     for (const auto& path : paths) {
         struct stat info {};
         if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return std::nullopt;
-        const auto modified = static_cast<long long>(info.st_mtim.tv_sec) * 1'000'000'000LL + info.st_mtim.tv_nsec;
         identity += '\n';
         identity += path.filename().string();
         identity += '\0';
         for (const auto value : {static_cast<unsigned long long>(info.st_dev),
                                  static_cast<unsigned long long>(info.st_ino),
                                  static_cast<unsigned long long>(info.st_size),
-                                 static_cast<unsigned long long>(modified)}) {
+                                 nanoseconds(info.st_mtim), nanoseconds(info.st_ctim)}) {
             identity += ' ';
             identity += std::to_string(value);
         }
