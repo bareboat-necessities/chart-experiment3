@@ -8,11 +8,14 @@
 
 namespace chart {
 
+enum class ReliefMaterial : std::uint32_t { inferred, land, water };
+
 struct ReliefVertex {
     // Local Web Mercator east and north coordinates, with signed elevation in metres.
     float x, y, elevation;
     // Normal in east, north, up order.
     float nx, ny, nz;
+    ReliefMaterial material{ReliefMaterial::inferred};
 };
 
 struct ReliefMesh {
@@ -49,9 +52,9 @@ struct ReliefContourSegment {
     float elevation;
 };
 
-struct ReliefLandMask {
-    std::span<const unsigned char> polygonWkb;
-    std::size_t firstExcludedRaster;
+struct ReliefSurfaceMask {
+    std::span<const unsigned char> landWkb;
+    std::span<const unsigned char> waterWkb;
 };
 
 // Charted depth samples hold their encoded elevations. Between samples,
@@ -62,6 +65,6 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
                              int gridIntervals, std::stop_token stop = {},
                              std::span<const ReliefControl> controls = {},
                              std::span<const ReliefContourSegment> shorelines = {},
-                             std::span<const ReliefLandMask> landMasks = {});
+                             std::span<const ReliefSurfaceMask> surfaceMasks = {});
 
 } // namespace chart

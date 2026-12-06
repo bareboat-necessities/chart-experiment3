@@ -2,9 +2,11 @@
 
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
+layout(location = 2) in uint surfaceMaterial;
 layout(location = 0) out vec3 reliefNormal;
 layout(location = 1) out float elevation;
 layout(location = 2) flat out uint shoreline;
+layout(location = 3) flat out uint material;
 
 layout(push_constant) uniform Transform {
     vec2 origin;
@@ -43,4 +45,5 @@ void main() {
     reliefNormal = vec3(normal.xy, normal.z / heightScale);
     elevation = position.z;
     shoreline = frame.shorelineDepthBias > 0.0 ? 1u : 0u;
+    material = surfaceMaterial;
 }

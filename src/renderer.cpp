@@ -348,7 +348,10 @@ enum class DrawPass { chart, raster, relief, reliefLine };
 static_assert(sizeof(ChartTransform) == 52);
 static_assert(sizeof(RasterTransform) == 32);
 static_assert(sizeof(ReliefTransform) == 64);
-static_assert(sizeof(ReliefVertex) == 24);
+static_assert(sizeof(ReliefVertex) == 28);
+static_assert(static_cast<std::uint32_t>(ReliefMaterial::inferred) == 0);
+static_assert(static_cast<std::uint32_t>(ReliefMaterial::land) == 1);
+static_assert(static_cast<std::uint32_t>(ReliefMaterial::water) == 2);
 
 double dot(Point a, Point b) {
     return a.x * b.x + a.y * b.y;
@@ -932,9 +935,10 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
         {3, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)},
         {4, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, offsetScale)},
     }};
-    const std::array<VkVertexInputAttributeDescription, 2> reliefAttributes{{
+    const std::array<VkVertexInputAttributeDescription, 3> reliefAttributes{{
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ReliefVertex, x)},
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(ReliefVertex, nx)},
+        {2, 0, VK_FORMAT_R32_UINT, offsetof(ReliefVertex, material)},
     }};
     auto vertexInput = vkInfo<VkPipelineVertexInputStateCreateInfo>(
         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);

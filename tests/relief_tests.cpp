@@ -17,7 +17,9 @@
 #include <iostream>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <semaphore>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -192,6 +194,26 @@ float heightAt(const chart::ReliefMesh& mesh, chart::Point point) {
     return vertex->elevation;
 }
 
+OGRPolygon polygon(std::span<const chart::Point> points) {
+    OGRLinearRing ring;
+    for (const auto point : points) ring.addPoint(point.x, point.y);
+    ring.closeRings();
+    OGRPolygon area;
+    if (area.addRing(&ring) != OGRERR_NONE) throw std::runtime_error("Cannot create the coastal fixture polygon");
+    return area;
+}
+
+std::vector<unsigned char> encodePolygon(const OGRGeometry& area) {
+    std::vector<unsigned char> bytes(area.WkbSize());
+    if (area.exportToWkb(wkbNDR, bytes.data()) != OGRERR_NONE) {
+        throw std::runtime_error("Cannot encode the coastal fixture polygon");
+    }
+    return bytes;
+}
+
+void expectSurface(const chart::ReliefMesh& mesh, chart::Point position,
+                   std::optional<chart::ReliefMaterial> material, float lower, float upper);
+
 void testChartedLandPriority(const std::filesystem::path& cache) {
     constexpr chart::Bounds tile{-200, -200, 200, 200};
     const auto fine = cache / "fine-chart-depth.tif";
@@ -202,24 +224,15 @@ void testChartedLandPriority(const std::filesystem::path& cache) {
     writeElevationFixture(coarse, tile, [](double x, double) { return x < 180 ? -18.0F : noElevation; });
     writeElevationFixture(regional, tile, [](double, double) { return -28.0F; });
     writeElevationFixture(dem, tile, [](double x, double) { return x < 0 ? 9.0F : 0.0F; });
-    const auto polygon = [](double west, double east) {
-        OGRLinearRing ring;
-        ring.addPoint(west, -100);
-        ring.addPoint(east, -100);
-        ring.addPoint(east, 80);
-        ring.addPoint(west, 80);
-        ring.closeRings();
-        OGRPolygon area;
-        area.addRing(&ring);
-        std::vector<unsigned char> bytes(area.WkbSize());
-        if (static_cast<const OGRGeometry&>(area).exportToWkb(wkbNDR, bytes.data()) != OGRERR_NONE) {
-            throw std::runtime_error("Cannot encode the charted land fixture");
-        }
-        return bytes;
+    const auto box = [](double west, double east) {
+        return encodePolygon(polygon(std::array{chart::Point{west, -100}, chart::Point{east, -100},
+                                                chart::Point{east, 80}, chart::Point{west, 80}}));
     };
-    const auto fineLand = polygon(-110, -30);
-    const auto coarseLand = polygon(70, 160);
-    const std::array masks{chart::ReliefLandMask{fineLand, 0}, chart::ReliefLandMask{coarseLand, 1}};
+    const auto fineLand = box(-110, -30);
+    const auto fineWater = box(15, 100);
+    const auto coarseLand = box(70, 160);
+    const std::array masks{chart::ReliefSurfaceMask{fineLand, fineWater},
+                           chart::ReliefSurfaceMask{coarseLand, {}}};
     const std::array sources{
         chart::ReliefRaster{fine, 0, false, chart::ReliefRasterKind::encDepth},
         chart::ReliefRaster{coarse, 0, false, chart::ReliefRasterKind::encDepth},
@@ -227,14 +240,106 @@ void testChartedLandPriority(const std::filesystem::path& cache) {
         chart::ReliefRaster{regional}
     };
     const auto mesh = chart::prepareReliefMesh(tile, sources, 40, {}, {}, {}, masks);
-    if (std::abs(heightAt(mesh, {-70, -50}) - 9) > 0.01F ||
-        std::abs(heightAt(mesh, {-150, -50}) - (-8)) > 0.01F ||
-        std::abs(heightAt(mesh, {80, -50}) - (-8)) > 0.01F ||
-        std::abs(heightAt(mesh, {120, -50})) > 0.01F ||
-        std::abs(heightAt(mesh, {150, 110}) - (-18)) > 0.01F ||
-        std::abs(heightAt(mesh, {200, 110}) - (-28)) > 0.01F) {
-        throw std::runtime_error("Charted land did not exclude coarser depths while preserving finer surrounding water");
+    using Material = chart::ReliefMaterial;
+    expectSurface(mesh, {-70, -50}, Material::land, 8.99F, 9.01F);
+    expectSurface(mesh, {-150, -50}, {}, -8.01F, -7.99F);
+    expectSurface(mesh, {80, -50}, Material::water, -8.01F, -7.99F);
+    expectSurface(mesh, {120, -50}, Material::land, -0.01F, 0.01F);
+    expectSurface(mesh, {150, 110}, {}, -18.01F, -17.99F);
+    expectSurface(mesh, {200, 110}, {}, -28.01F, -27.99F);
+}
+
+void expectSurface(const chart::ReliefMesh& mesh, chart::Point position,
+                   std::optional<chart::ReliefMaterial> material, float lower, float upper) {
+    const chart::Point point{position.x - mesh.origin.x, position.y - mesh.origin.y};
+    const auto cross = [](chart::Point a, chart::Point b) { return a.x * b.y - a.y * b.x; };
+    bool found = false;
+    for (std::size_t face = 0; face < mesh.indices.size(); face += 3) {
+        const auto& a = mesh.vertices.at(mesh.indices.at(face));
+        const auto& b = mesh.vertices.at(mesh.indices.at(face + 1));
+        const auto& c = mesh.vertices.at(mesh.indices.at(face + 2));
+        const chart::Point ab{static_cast<double>(b.x) - a.x, static_cast<double>(b.y) - a.y};
+        const chart::Point ac{static_cast<double>(c.x) - a.x, static_cast<double>(c.y) - a.y};
+        const chart::Point ap{point.x - a.x, point.y - a.y};
+        const double area = cross(ab, ac);
+        if (std::abs(area) < 1e-10) continue;
+        const double wb = cross(ap, ac) / area;
+        const double wc = cross(ab, ap) / area;
+        const double wa = 1 - wb - wc;
+        if (std::min({wa, wb, wc}) < -0.00001) continue;
+        const double height = wa * a.elevation + wb * b.elevation + wc * c.elevation;
+        if ((material && (a.material != *material || b.material != *material || c.material != *material)) ||
+            !(height >= lower && height <= upper)) {
+            throw std::runtime_error("Wrong coastal surface at (" + std::to_string(position.x) + ", " +
+                std::to_string(position.y) + "), elevation " + std::to_string(height));
+        }
+        found = true;
     }
+    if (!found) {
+        throw std::runtime_error("Missing coastal surface at (" + std::to_string(position.x) + ", " +
+                                 std::to_string(position.y) + ")");
+    }
+}
+
+void testCoastalSurface(const std::filesystem::path& cache) {
+    constexpr chart::Bounds tile{-200, -200, 200, 200};
+    const auto sea = cache / "coastal-enc-depth.tif";
+    const auto regional = cache / "coastal-regional.tif";
+    const auto dem = cache / "coastal-land-dem.tif";
+    writeElevationFixture(sea, tile, [](double x, double y) {
+        return x < 0 && y < -60 ? -8.0F : noElevation;
+    });
+    writeElevationFixture(regional, tile, [](double, double y) { return y > 80 ? -28.0F : 14.0F; });
+    writeElevationFixture(dem, tile, [](double x, double) { return x >= 0 ? 12.0F : noElevation; });
+    const std::array sources{
+        chart::ReliefRaster{sea, 0, false, chart::ReliefRasterKind::encDepth},
+        chart::ReliefRaster{dem, 0, true, chart::ReliefRasterKind::landDem},
+        chart::ReliefRaster{regional}
+    };
+    constexpr chart::Point west{-250, -85.8}, east{250, 89.2};
+    const auto mainland = polygon(std::array{west, east, chart::Point{250, 250}, chart::Point{-250, 250}});
+    const auto ocean = polygon(std::array{chart::Point{-250, -250}, chart::Point{250, -250}, east, west});
+    const auto island = polygon(std::array{chart::Point{62, -116}, chart::Point{68, -116},
+                                          chart::Point{68, -112}, chart::Point{62, -112}});
+    const auto inlet = polygon(std::array{chart::Point{-69, 114}, chart::Point{-59, 114},
+                                         chart::Point{-59, 123}, chart::Point{-69, 123}});
+    const OGRGeometryUniquePtr mainlandWithWater(mainland.Difference(&inlet));
+    const OGRGeometryUniquePtr oceanWithLand(ocean.Difference(&island));
+    OGRMultiPolygon land, water;
+    if (!mainlandWithWater || !oceanWithLand ||
+        land.addGeometry(mainlandWithWater.get()) != OGRERR_NONE || land.addGeometry(&island) != OGRERR_NONE ||
+        water.addGeometry(oceanWithLand.get()) != OGRERR_NONE || water.addGeometry(&inlet) != OGRERR_NONE) {
+        throw std::runtime_error("Cannot construct the coastal fixture with separate land and water");
+    }
+    const auto landWkb = encodePolygon(land);
+    const auto waterWkb = encodePolygon(water);
+    const std::array masks{chart::ReliefSurfaceMask{landWkb, waterWkb}};
+    const std::array shorelines{chart::ReliefContourSegment{west, east, 0}};
+    const std::array controls{
+        chart::ReliefControl{{-47.5, -35.75}, -3.25F, chart::ReliefControlKind::depth},
+        chart::ReliefControl{{48.125, -149.625}, 0.75F, chart::ReliefControlKind::depth},
+        chart::ReliefControl{{80.75, 134.125}, -20.0F, chart::ReliefControlKind::depth}
+    };
+    const auto mesh = chart::prepareReliefMesh(tile, sources, 40, {}, controls, shorelines, masks);
+    using Material = chart::ReliefMaterial;
+    // Check both sides of an off-grid boundary. The regional source thinks
+    // this part of the harbor is land. Exact coast samples must meet at zero.
+    for (int x = -185; x <= 185; x += 5) {
+        const double latitude = west.y + (x - west.x) * (east.y - west.y) / (east.x - west.x);
+        expectSurface(mesh, {static_cast<double>(x), latitude}, {}, -0.04F, 0.04F);
+        expectSurface(mesh, {static_cast<double>(x), latitude + 0.18}, Material::land, -0.001F, 14);
+        expectSurface(mesh, {static_cast<double>(x), latitude - 0.18}, Material::water, -12, 0.001F);
+    }
+    // No regular mesh point falls inside the small island. Its boundaries
+    // still prevent adjoining seabed from drawing over it.
+    expectSurface(mesh, {64.8, -114.2}, Material::land, -0.001F, 12.01F);
+    expectSurface(mesh, {64.8, -116.4}, Material::water, -28, 0.001F);
+    expectSurface(mesh, {-63.8, 119.1}, Material::water, -28.01F, 0.001F);
+    expectSurface(mesh, {-58.8, 119.1}, Material::land, -0.001F, 0.001F);
+    expectSurface(mesh, {-140, -130}, Material::water, -8.01F, -7.99F);
+    expectSurface(mesh, controls[0].position, Material::water, -3.26F, -3.24F);
+    expectSurface(mesh, controls[1].position, Material::water, 0.74F, 0.76F);
+    expectSurface(mesh, controls[2].position, Material::land, -0.001F, 12.01F);
 }
 
 void testEnrichedRelief(const std::filesystem::path& cache) {
@@ -530,6 +635,10 @@ void testOriginalShoreline(const std::filesystem::path& archive, const std::file
         const auto before = sample;
         while (auto* next = coast->GetNextFeature()) {
             const std::unique_ptr<OGRFeature, decltype(&OGRFeature::DestroyFeature)> feature(next, OGRFeature::DestroyFeature);
+            if (std::string_view(layer) == "SLCONS") {
+                const auto level = feature->GetFieldAsInteger("WATLEV");
+                if (level == 3 || level == 4 || level == 5 || level == 7) continue;
+            }
             const auto* geometry = feature->GetGeometryRef();
             if (!geometry || geometry->IsEmpty()) continue;
             if (wkbFlatten(geometry->getGeometryType()) == wkbLineString) {
@@ -582,6 +691,19 @@ void testBusyEncRelief(const std::filesystem::path& cache, const std::filesystem
         if (!coverage || coverage->IsEmpty() || !coverage->IsValid() || !coverage->Intersects(&center)) {
             throw std::runtime_error("The cached ENC coverage did not include its Boston viewport in Web Mercator");
         }
+        decoded = nullptr;
+        if (detail->waterWkb.empty() || OGRGeometryFactory::createFromWkb(
+                detail->waterWkb.data(), nullptr, &decoded, detail->waterWkb.size()) != OGRERR_NONE) {
+            throw std::runtime_error("The cached ENC did not retain its DEPARE and DRGARE geometry");
+        }
+        const OGRGeometryUniquePtr water(decoded);
+        if (!water || water->IsEmpty() || !water->IsValid()) {
+            throw std::runtime_error("The charted water footprint was invalid");
+        }
+        const OGRGeometryUniquePtr outside(water->Difference(coverage.get()));
+        if (!outside || (!outside->IsEmpty() && OGR_G_Area(OGRGeometry::ToHandle(outside.get())) > 0.001)) {
+            throw std::runtime_error("The charted water footprint extended past M_COVR coverage");
+        }
         testOriginalShoreline(archive, cache / "original-enc", detail->shorelines);
         if (std::ranges::none_of(update->meshes, [](const auto& tile) { return !tile.second->shorelines.empty(); })) {
             throw std::runtime_error("Offline relief omitted the chart's shoreline from the visible terrain");
@@ -591,10 +713,12 @@ void testBusyEncRelief(const std::filesystem::path& cache, const std::filesystem
             for (const auto& [tile, mesh] : update->meshes) {
                 (void)tile;
                 const auto point = control.position;
-                if (std::ranges::any_of(mesh->vertices, [&](const chart::ReliefVertex& vertex) {
+                if (std::ranges::any_of(mesh->indices, [&](std::uint32_t index) {
+                    const auto& vertex = mesh->vertices.at(index);
                     return std::abs(mesh->origin.x + vertex.x - point.x) < 0.025 &&
                            std::abs(mesh->origin.y + vertex.y - point.y) < 0.025 &&
-                           std::abs(vertex.elevation - control.elevation) < 0.01F;
+                           std::abs(vertex.elevation - control.elevation) < 0.01F &&
+                           vertex.material == chart::ReliefMaterial::water;
                 })) return;
             }
         }
@@ -627,6 +751,7 @@ int main(int argc, char** argv) {
         } else {
             testMesh(cache);
             testChartedLandPriority(cache);
+            testCoastalSurface(cache);
             testEnrichedRelief(cache);
             testSeabedShape(cache);
             testObservedTileSeam(cache);

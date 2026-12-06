@@ -83,14 +83,15 @@ chart::Chart testChart() {
     return fixture;
 }
 
-std::shared_ptr<chart::ReliefMesh> surface(chart::Bounds bounds, float elevation) {
+std::shared_ptr<chart::ReliefMesh> surface(chart::Bounds bounds, float elevation,
+                                          chart::ReliefMaterial material = chart::ReliefMaterial::inferred) {
     auto mesh = std::make_shared<chart::ReliefMesh>();
     mesh->bounds = bounds;
     mesh->minimumElevation = mesh->maximumElevation = elevation;
     for (const auto point : triangles(bounds)) {
         mesh->indices.push_back(static_cast<std::uint32_t>(mesh->vertices.size()));
         mesh->vertices.push_back({static_cast<float>(point.x), static_cast<float>(point.y),
-                                  elevation, 0, 0, 1});
+                                  elevation, 0, 0, 1, material});
     }
     return mesh;
 }
@@ -182,6 +183,20 @@ void testExaggeration(chart::Renderer& renderer) {
            "Shallow seabed projection should reflect the twelvefold depth scale");
 }
 
+void testChartedMaterials(chart::Renderer& renderer) {
+    renderer.setRelief({surface({-220, -80, -100, 80}, 0, chart::ReliefMaterial::land),
+                        surface({-50, -80, 50, 80}, 0),
+                        surface({100, -80, 220, 80}, 2, chart::ReliefMaterial::water)});
+    const auto image = snapshot(renderer, {{0, 0}, 2, 0, 80});
+    const auto dry = pixel(image, width / 2 - 80, height / 2);
+    const auto seaLevel = pixel(image, width / 2, height / 2);
+    const auto drying = pixel(image, width / 2 + 80, height / 2);
+    expect((dry & 0xffU) > ((dry >> 16) & 0xffU) && dry != seaLevel,
+           "Charted dry land at zero elevation should keep the land color");
+    expect(drying == seaLevel && drying != pixel(image, 0, 0),
+           "A charted drying area above zero should keep the shallow seabed color");
+}
+
 void testSteepShoreline(chart::Renderer& renderer) {
     const chart::Bounds bounds{-280, -180, 280, 180};
     const chart::View standardView{{0, 0}, 2, 0, 60};
@@ -253,6 +268,7 @@ int main(int argc, char** argv) {
         chart::Renderer renderer(window.get(), {.samples = 1});
         testDecluttering(renderer, fixture);
         testExaggeration(renderer);
+        testChartedMaterials(renderer);
         testSteepShoreline(renderer);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

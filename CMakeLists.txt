@@ -70,6 +70,7 @@ add_library(chart-data STATIC
     src/catalogue.cpp
     src/cache.cpp src/enc.cpp src/enc_signals.cpp src/enc_text.cpp src/noaa.cpp src/noaa_catalog.cpp src/noaa_raster.cpp
     src/navigation.cpp src/charts.cpp src/png_snapshot.cpp src/enc_relief.cpp src/relief_loader.cpp src/relief_mesh.cpp
+    src/relief_coast.cpp
     src/gdal_registration.cpp src/preparation_pool.cpp)
 target_include_directories(chart-data PUBLIC src "${PORTRAYAL_SOURCE}" PRIVATE "${RELIEF_SOURCE}")
 set_source_files_properties(src/catalogue.cpp PROPERTIES COMPILE_DEFINITIONS

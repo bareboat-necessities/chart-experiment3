@@ -91,7 +91,7 @@ Use `--rotation DEGREES` for the initial clockwise chart angle and `--tilt DEGRE
 
 Tilt past 60° to see three-dimensional shaded relief. The relief view keeps selected names of places such as islands, harbors, and channels. At 4 ground metres per pixel or closer, it shows buoys that fit around other buoys and the selected names. Return to 60° or lower to display soundings, navigation lines, lights, and the full chart symbology.
 
-The relief mesh follows the charted shoreline at zero display elevation. Charted land outlines keep small islands and other dry areas from being submerged by coarser bathymetry. Elevation rasters supply the inland terrain, with finer USGS 3DEP data where available. Land elevation is exaggerated 2× and depth 12×.
+The relief mesh follows the finest loaded ENC land and water polygons, including small islands and enclosed water. The two surfaces meet at zero display elevation along their shared charted shoreline. Charted drying areas use the seabed colors at their charted heights. Elevation rasters supply inland heights, with finer USGS 3DEP data where available. Land elevation is exaggerated 2× and depth 12×.
 
 ENC soundings, depth contours, and known shoal depths constrain the seabed at their charted positions. In overlapping charts, the larger-scale ENC takes precedence. NOAA ETOPO fills gaps and guides the shape between charted depths to soften interpolation ridges. The shoreline's zero height is a display reference. Soundings retain their charted values. [NOAA ETOPO 2022](https://www.ncei.noaa.gov/products/etopo-global-relief-model) · [USGS 3DEP](https://www.usgs.gov/3d-elevation-program)
 

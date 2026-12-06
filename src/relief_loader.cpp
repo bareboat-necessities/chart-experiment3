@@ -782,16 +782,16 @@ private:
         std::vector<ReliefControl> controls;
         std::vector<ReliefContourSegment> shorelines;
         std::vector<ChartCoverage> coverage;
-        std::vector<ReliefLandMask> landMasks;
+        std::vector<ReliefSurfaceMask> surfaceMasks;
         std::size_t finerCount = 0;
-        std::size_t rasterOffset = 0;
         for (std::size_t cell = 0; cell < input.enc.size(); ++cell) {
             if (stop.stop_requested()) return {};
             const auto& [resolution, data] = input.enc[cell];
             if (cell == 0 || resolution != input.enc[cell - 1].resolution) finerCount = coverage.size();
             const auto finer = std::span(coverage).first(finerCount);
-            if (!data->landWkb.empty()) landMasks.push_back({data->landWkb, rasterOffset});
-            rasterOffset += data->rasters.size();
+            if (!data->landWkb.empty() || !data->waterWkb.empty()) {
+                surfaceMasks.push_back({data->landWkb, data->waterWkb});
+            }
             for (auto point : data->controls) {
                 point.position = rebase(point.position);
                 const auto p = point.position;
@@ -813,7 +813,7 @@ private:
             }
         }
         return prepareReliefMesh(reliefTileBounds(tile), input.rasters, meshIntervals(tile), stop,
-                                 controls, shorelines, landMasks);
+                                 controls, shorelines, surfaceMasks);
     }
 
     void prepareMesh(Tile& tile) {

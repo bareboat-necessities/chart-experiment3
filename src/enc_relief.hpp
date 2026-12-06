@@ -16,6 +16,8 @@ struct EncReliefData {
     std::vector<unsigned char> coverageWkb;
     // LNDARE polygons define the land footprint, independently of elevation.
     std::vector<unsigned char> landWkb;
+    // DEPARE and DRGARE polygons define charted water, including drying areas.
+    std::vector<unsigned char> waterWkb;
 };
 
 // The charted terrain rasters supply interpolated detail. Observations and

@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <numbers>
 #include <stdexcept>
 
@@ -30,9 +31,9 @@ constexpr auto maxExpandedArchive = 128ULL << 20;
 constexpr int maxGridSide = 720;
 constexpr std::uint32_t maxControls = 750'000;
 constexpr std::uint32_t maxContourSegments = 250'000;
-constexpr std::uint32_t maxCoverageBytes = 8U << 20;
+constexpr std::uint32_t maxPolygonBytes = 8U << 20;
 constexpr float noData = -32768.0F;
-constexpr std::array cacheMagic{'E', 'N', 'C', 'R', 'E', 'L', '5', '\0'};
+constexpr std::array cacheMagic{'E', 'N', 'C', 'R', 'E', 'L', '6', '\0'};
 
 class EncStaging {
 public:
@@ -163,7 +164,7 @@ Geometry mergePolygons(const OGRMultiPolygon& polygons) {
 }
 
 std::vector<unsigned char> encodePolygon(const Geometry& polygon, std::stop_token stop) {
-    if (!polygon || polygon->IsEmpty() || !polygon->IsValid() || polygon->WkbSize() > maxCoverageBytes ||
+    if (!polygon || polygon->IsEmpty() || !polygon->IsValid() || polygon->WkbSize() > maxPolygonBytes ||
         stop.stop_requested()) return {};
     std::vector<unsigned char> encoded(polygon->WkbSize());
     if (polygon->exportToWkb(wkbNDR, encoded.data()) != OGRERR_NONE) return {};
@@ -191,17 +192,20 @@ Geometry collectCoverage(GDALDataset& cell, double longitude, std::stop_token st
     return coverage;
 }
 
-Geometry collectLand(GDALDataset& cell, double longitude, const Geometry& coverage, std::stop_token stop) {
+Geometry collectSurface(GDALDataset& cell, std::initializer_list<const char*> layers, double longitude,
+                        const Geometry& coverage, std::stop_token stop) {
     OGRMultiPolygon polygons;
-    visitLayer(cell, "LNDARE", stop, [&](const OGRFeature&, const OGRGeometry& geometry) {
-        collectProjectedPolygon(polygons, geometry, longitude, stop);
-    });
-    if (stop.stop_requested() || polygons.IsEmpty()) return {};
-    auto land = mergePolygons(polygons);
-    if (land && coverage && coverage->IsValid() && !stop.stop_requested()) {
-        land.reset(land->Intersection(coverage.get()));
+    for (const auto* layer : layers) {
+        visitLayer(cell, layer, stop, [&](const OGRFeature&, const OGRGeometry& geometry) {
+            collectProjectedPolygon(polygons, geometry, longitude, stop);
+        });
     }
-    return land;
+    if (stop.stop_requested() || polygons.IsEmpty()) return {};
+    auto surface = mergePolygons(polygons);
+    if (surface && coverage && coverage->IsValid() && !stop.stop_requested()) {
+        surface.reset(surface->Intersection(coverage.get()));
+    }
+    return surface;
 }
 
 bool usableSounding(const OGRFeature& feature, bool hazard) {
@@ -362,13 +366,16 @@ void collectObservations(GDALDataset& cell, const CellInfo& info, EncReliefData&
     });
     collectHazards(cell, observations, stop);
 
-    for (const auto* name : {"COALNE", "SLCONS"}) {
-        visitLayer(cell, name, stop, [&](const OGRFeature&, const OGRGeometry& geometry) {
-            // Natural and constructed charted shoreline lies on the zero
-            // display plane without constraining the relief elevation grid.
-            observations.shoreline(geometry);
-        });
-    }
+    visitLayer(cell, "COALNE", stop, [&](const OGRFeature&, const OGRGeometry& geometry) {
+        observations.shoreline(geometry);
+    });
+    visitLayer(cell, "SLCONS", stop, [&](const OGRFeature& feature, const OGRGeometry& geometry) {
+        // Submerged, drying, awash and floating structures lie within
+        // charted water and should not impose a zero-height coastline.
+        const auto waterLevel = number(feature, "WATLEV");
+        if (waterLevel == 3 || waterLevel == 4 || waterLevel == 5 || waterLevel == 7) return;
+        observations.shoreline(geometry);
+    });
     visitLayer(cell, "DEPCNT", stop, [&](const OGRFeature& feature, const OGRGeometry& geometry) {
         if (const auto depth = number(feature, "VALDCO")) observations.geometry(geometry, ReliefControlKind::depth, -*depth);
     });
@@ -495,12 +502,13 @@ bool validPosition(Point point) {
 bool loadCache(const fs::path& bundle, EncReliefData& result, std::stop_token stop) {
     std::ifstream file(bundle / "observations", std::ios::binary);
     std::array<char, cacheMagic.size()> magic{};
-    std::uint32_t count{}, shorelines{}, coverageBytes{}, landBytes{};
+    std::uint32_t count{}, shorelines{}, coverageBytes{}, landBytes{}, waterBytes{};
     std::uint8_t hasDepth{};
     if (!read(file, magic) || magic != cacheMagic || !read(file, hasDepth) || hasDepth > 1 ||
         !read(file, count) || count > maxControls || !read(file, shorelines) || shorelines > maxContourSegments ||
-        !read(file, coverageBytes) || coverageBytes > maxCoverageBytes ||
-        !read(file, landBytes) || landBytes > maxCoverageBytes) {
+        !read(file, coverageBytes) || coverageBytes > maxPolygonBytes ||
+        !read(file, landBytes) || landBytes > maxPolygonBytes ||
+        !read(file, waterBytes) || waterBytes > maxPolygonBytes) {
         return false;
     }
     result.controls.reserve(count);
@@ -524,6 +532,8 @@ bool loadCache(const fs::path& bundle, EncReliefData& result, std::stop_token st
     if (coverageBytes && !file.read(reinterpret_cast<char*>(result.coverageWkb.data()), coverageBytes)) return false;
     result.landWkb.resize(landBytes);
     if (landBytes && !file.read(reinterpret_cast<char*>(result.landWkb.data()), landBytes)) return false;
+    result.waterWkb.resize(waterBytes);
+    if (waterBytes && !file.read(reinterpret_cast<char*>(result.waterWkb.data()), waterBytes)) return false;
     if (file.peek() != std::char_traits<char>::eof() || file.bad() || stop.stop_requested()) return false;
 
     if (hasDepth) {
@@ -547,6 +557,7 @@ bool saveObservations(const fs::path& bundle, const EncReliefData& data, bool ha
     write(file, static_cast<std::uint32_t>(data.shorelines.size()));
     write(file, static_cast<std::uint32_t>(data.coverageWkb.size()));
     write(file, static_cast<std::uint32_t>(data.landWkb.size()));
+    write(file, static_cast<std::uint32_t>(data.waterWkb.size()));
     for (const auto& control : data.controls) {
         if (stop.stop_requested()) return false;
         write(file, control.position);
@@ -562,6 +573,7 @@ bool saveObservations(const fs::path& bundle, const EncReliefData& data, bool ha
         file.write(reinterpret_cast<const char*>(data.coverageWkb.data()), data.coverageWkb.size());
     }
     if (!data.landWkb.empty()) file.write(reinterpret_cast<const char*>(data.landWkb.data()), data.landWkb.size());
+    if (!data.waterWkb.empty()) file.write(reinterpret_cast<const char*>(data.waterWkb.data()), data.waterWkb.size());
     file.close();
     return true;
 }
@@ -606,7 +618,7 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
         (source.archiveIndex ? std::to_string(*source.archiveIndex) : std::string{});
     const auto fingerprint = encSourcesFingerprint(files, stop);
     if (!source.fingerprint.empty() && fingerprint != source.fingerprint) return std::nullopt;
-    const auto cache = cacheDirectory / "relief-enc-v5";
+    const auto cache = cacheDirectory / "relief-enc-v6";
     const auto target = cache / (fingerprint + "-" + encSourcesFingerprint({}, stop, selector));
     registerGdalDrivers();
     EncReliefData data;
@@ -623,7 +635,10 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
     const auto info = cellInfo(*dataset, stop);
     const auto coverage = collectCoverage(*dataset, info.longitude, stop);
     data.coverageWkb = encodePolygon(coverage, stop);
-    data.landWkb = encodePolygon(collectLand(*dataset, info.longitude, coverage, stop), stop);
+    data.landWkb = encodePolygon(collectSurface(*dataset, {"LNDARE"}, info.longitude, coverage, stop), stop);
+    // Use the charted footprint even for depth ranges that dry at chart datum.
+    data.waterWkb = encodePolygon(collectSurface(*dataset, {"DEPARE", "DRGARE"}, info.longitude, coverage, stop),
+                                  stop);
     collectObservations(*dataset, info, data, stop);
     if (stop.stop_requested()) return std::nullopt;
 
@@ -644,7 +659,7 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
 
     if (stop.stop_requested() ||
         (!hasDepth && data.controls.empty() && data.shorelines.empty() && data.coverageWkb.empty() &&
-         data.landWkb.empty()) ||
+         data.landWkb.empty() && data.waterWkb.empty()) ||
         encSourcesFingerprint(files, stop) != fingerprint || !saveObservations(bundle, data, hasDepth, stop)) {
         return std::nullopt;
     }
