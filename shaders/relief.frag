@@ -2,6 +2,7 @@
 
 layout(location = 0) in vec3 reliefNormal;
 layout(location = 1) in float elevation;
+layout(location = 2) flat in uint shoreline;
 layout(location = 0) out vec4 color;
 
 layout(constant_id = 0) const bool srgbTarget = false;
@@ -17,6 +18,11 @@ vec3 linearToSrgb(vec3 value) {
 }
 
 void main() {
+    if (shoreline != 0u) {
+        const vec3 ink = vec3(0.035, 0.10, 0.115);
+        color = vec4(srgbTarget ? ink : linearToSrgb(ink), 0.78);
+        return;
+    }
     float depth = sqrt(clamp(-elevation / 40.0, 0.0, 1.0));
     vec3 seabed = mix(vec3(0.38, 0.58, 0.51), vec3(0.23, 0.36, 0.46), depth);
     vec3 albedo = elevation > 0.0 ? landAlbedo : seabed;

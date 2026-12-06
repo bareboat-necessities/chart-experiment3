@@ -21,18 +21,47 @@ struct ReliefMesh {
     std::vector<ReliefVertex> vertices;
     std::vector<std::uint32_t> indices;
     float minimumElevation{}, maximumElevation{};
+    // Consecutive pairs of charted shoreline endpoints at nominal elevation zero.
+    std::vector<ReliefVertex> shorelines{};
 };
+
+enum class ReliefRasterKind { regional, encDepth, landDem };
 
 struct ReliefRaster {
     std::filesystem::path path;
     double offsetMeters{};
     bool landOnly{};
+    ReliefRasterKind kind{ReliefRasterKind::regional};
 };
 
-// The first valid sample wins within each source class. Land-only sources can
-// refine the elevation but cannot replace negative bathymetry.
-// Sources should include at least one mesh interval of padding around the tile.
+enum class ReliefControlKind { depth, depthLimit };
+
+// Positions are global Web Mercator coordinates. Elevations are signed metres.
+struct ReliefControl {
+    Point position;
+    float elevation;
+    ReliefControlKind kind;
+};
+
+struct ReliefContourSegment {
+    Point start;
+    Point end;
+    float elevation;
+};
+
+struct ReliefLandMask {
+    std::span<const unsigned char> polygonWkb;
+    std::size_t firstExcludedRaster;
+};
+
+// Charted depth samples hold their encoded elevations. Between samples,
+// local regional bathymetry shape can soften charted interpolation. The DEM
+// supplies inland heights, with the charted shoreline tied to nominal zero.
+// Sources should include two mesh intervals of padding around the tile.
 ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
-                             int gridIntervals, std::stop_token stop = {});
+                             int gridIntervals, std::stop_token stop = {},
+                             std::span<const ReliefControl> controls = {},
+                             std::span<const ReliefContourSegment> shorelines = {},
+                             std::span<const ReliefLandMask> landMasks = {});
 
 } // namespace chart

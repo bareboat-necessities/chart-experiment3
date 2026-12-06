@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -120,6 +123,16 @@ struct SymbolAtlas {
     std::uint32_t background{color(147, 174, 187)};
 };
 
+struct EncSource {
+    std::filesystem::path path;
+    // Selects a local ZIP member in sorted base-path order. NOAA ZIPs use the
+    // cell name and loose cells open the base file directly.
+    std::optional<std::size_t> archiveIndex;
+    std::string fingerprint{};
+
+    bool operator==(const EncSource&) const = default;
+};
+
 struct Chart {
     std::string name;
     Bounds bounds;
@@ -127,6 +140,7 @@ struct Chart {
     std::uint32_t usageBand{};
     std::vector<Tile> tiles;
     std::shared_ptr<const SymbolAtlas> atlas{};
+    EncSource encSource{}; // Attached by the source loader after cache reads.
 };
 
 struct View {

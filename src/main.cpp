@@ -916,7 +916,10 @@ void show(const Options& options, chart::PreparationPool& preparation) {
             std::vector<chart::EncReliefCell> encRelief;
             if (reliefActive) {
                 for (const auto& entry : charts) {
-                    if (entry.usageBand >= 5) encRelief.push_back({entry.name, entry.bounds});
+                    if (!entry.encSource.path.empty()) {
+                        encRelief.push_back({entry.name, entry.bounds, entry.encSource,
+                                             entry.compilationScale, entry.usageBand});
+                    }
                 }
             }
             if (relief->requestViewport(view, logical, loader.busy(), true, encRelief)) {
@@ -1065,7 +1068,10 @@ void prepare(const Options& options, chart::PreparationPool& preparation) {
     chart::streamCharts(sources, [&](chart::Chart entry) {
         stats.add(entry);
         bounds.push_back(entry.bounds);
-        if (steep && entry.usageBand >= 5) encRelief.push_back({entry.name, entry.bounds});
+        if (steep && !entry.encSource.path.empty()) {
+            encRelief.push_back({entry.name, entry.bounds, std::move(entry.encSource),
+                                 entry.compilationScale, entry.usageBand});
+        }
     }, {}, {}, &preparation);
     if (stats.cells == 0) {
         throw std::runtime_error("No ENC charts were loaded");

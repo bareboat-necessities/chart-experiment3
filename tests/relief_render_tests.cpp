@@ -182,6 +182,36 @@ void testExaggeration(chart::Renderer& renderer) {
            "Shallow seabed projection should reflect the twelvefold depth scale");
 }
 
+void testSteepShoreline(chart::Renderer& renderer) {
+    const chart::Bounds bounds{-280, -180, 280, 180};
+    const chart::View standardView{{0, 0}, 2, 0, 60};
+    const chart::View steepView{{0, 0}, 2, 0, 80};
+    for (const bool withDem : {false, true}) {
+        if (withDem) renderer.setRelief({surface(bounds, 0)});
+        else renderer.setRelief({});
+        const auto standard = snapshot(renderer, standardView);
+        const auto unmarked = snapshot(renderer, steepView);
+
+        auto mesh = withDem ? surface(bounds, 0) : std::make_shared<chart::ReliefMesh>();
+        mesh->bounds = bounds;
+        mesh->shorelines = {{-180, 55, 0, 0, 0, 1}, {180, 55, 0, 0, 0, 1}};
+        renderer.setRelief({mesh});
+        expect(snapshot(renderer, standardView).rgba == standard.rgba,
+               "The steep shoreline pass should leave the standard chart unchanged");
+
+        const auto marked = snapshot(renderer, steepView);
+        // At 2 m/px with 80-degree tilt, the encoded zero-height shoreline
+        // projects near row 195 independently of any relief exaggeration.
+        int coastPixels = 0;
+        for (int y = 190; y < 201; ++y) {
+            for (int x = 240; x < 400; ++x) {
+                coastPixels += pixel(marked, x, y) != pixel(unmarked, x, y);
+            }
+        }
+        expect(coastPixels > 30, "The original shoreline should remain visible at water level in steep relief");
+    }
+}
+
 void testBostonMetadata(const std::filesystem::path& cache) {
     chart::ChartSources sources;
     sources.cacheDirectory = cache;
@@ -223,6 +253,7 @@ int main(int argc, char** argv) {
         chart::Renderer renderer(window.get(), {.samples = 1});
         testDecluttering(renderer, fixture);
         testExaggeration(renderer);
+        testSteepShoreline(renderer);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

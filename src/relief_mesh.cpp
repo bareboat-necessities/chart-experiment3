@@ -6,7 +6,9 @@
 #include <array>
 #include <charconv>
 #include <cstdlib>
+#include <gdal_alg.h>
 #include <gdal_priv.h>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -145,42 +147,144 @@ struct ElevationGrid {
     }
 };
 
-ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int intervals, std::stop_token stop) {
-    const auto width = intervals + 3;
-    const auto step = (tile.east - tile.west) / intervals;
+std::vector<std::size_t> sampleLandMasks(Bounds tile, std::span<const ReliefLandMask> masks,
+                                         double step, int halo, int width, std::stop_token stop) {
+    constexpr auto uncharted = std::numeric_limits<std::size_t>::max();
     const auto count = static_cast<std::size_t>(width) * width;
-    ElevationGrid grid{width, step, std::vector<float>(count, missing)};
+    std::vector<std::size_t> priority(count, uncharted);
+    if (masks.empty()) return priority;
+
+    registerGdalDrivers();
+    auto* driver = GetGDALDriverManager()->GetDriverByName("MEM");
+    const Dataset raster(driver ? driver->Create("", width, width, 1, GDT_Byte, nullptr) : nullptr, &GDALClose);
+    if (!raster) throw std::runtime_error("Cannot create charted land grid");
+    auto* band = raster->GetRasterBand(1);
+    constexpr int bandIndex = 1;
+    constexpr double land = 1;
+    const auto pad = (halo + 0.5) * step;
+    const Bounds gridBounds{tile.west - pad, tile.south - pad, tile.east + pad, tile.north + pad};
+    std::vector<unsigned char> pixels(count);
+    for (const auto& mask : masks) {
+        if (stop.stop_requested()) return {};
+        OGRGeometry* decoded{};
+        if (mask.polygonWkb.empty() || OGRGeometryFactory::createFromWkb(mask.polygonWkb.data(), nullptr,
+                &decoded, mask.polygonWkb.size()) != OGRERR_NONE) continue;
+        const OGRGeometryUniquePtr polygon(decoded);
+        if (!polygon || polygon->IsEmpty()) continue;
+        OGREnvelope extent;
+        polygon->getEnvelope(&extent);
+        const auto center = (extent.MinX + extent.MaxX) * 0.5;
+        const auto shift = std::round((tile.center().x - center) / worldWidth) * worldWidth;
+        if (!gridBounds.intersects({extent.MinX + shift, extent.MinY, extent.MaxX + shift, extent.MaxY})) continue;
+
+        double transform[]{gridBounds.west - shift, step, 0, gridBounds.north, 0, -step};
+        const auto geometry = OGRGeometry::ToHandle(polygon.get());
+        if (raster->SetGeoTransform(transform) != CE_None || band->Fill(0) != CE_None ||
+            GDALRasterizeGeometries(raster.get(), 1, &bandIndex, 1, &geometry, nullptr, nullptr, &land,
+                                    nullptr, nullptr, nullptr) != CE_None ||
+            band->RasterIO(GF_Read, 0, 0, width, width, pixels.data(), width, width, GDT_Byte,
+                           0, 0, nullptr) != CE_None) throw std::runtime_error("Cannot sample charted land grid");
+        for (std::size_t i = 0; i < count; ++i) {
+            if (pixels[i]) priority[i] = std::min(priority[i], mask.firstExcludedRaster);
+        }
+    }
+    return priority;
+}
+
+ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int intervals, std::stop_token stop,
+                     std::span<const ReliefLandMask> landMasks) {
+    const auto step = (tile.east - tile.west) / intervals;
+    const bool modulate = std::ranges::any_of(rasters, [](const ReliefRaster& source) {
+        return source.kind == ReliefRasterKind::encDepth;
+    }) && std::ranges::any_of(rasters, [](const ReliefRaster& source) {
+        return source.kind == ReliefRasterKind::regional && !source.landOnly;
+    });
+    // Modulate the normal-computation halo as well as the visible knots.
+    // An extra input ring makes this neighborhood identical across tiles.
+    const int halo = modulate ? 2 : 1;
+    const int width = intervals + 1 + halo * 2;
+    const auto count = static_cast<std::size_t>(width) * width;
+    const auto landPriority = sampleLandMasks(tile, landMasks, step, halo, width, stop);
+    if (stop.stop_requested()) return {};
+    std::vector<float> regional(count, missing);
     std::vector<float> land(count, missing);
+    std::vector<float> surveyedLand(count, missing);
+    std::vector<float> charted(count, missing);
+    std::vector<const ReliefRaster*> regionalSource(modulate ? count : 0);
+    std::vector<const ReliefRaster*> chartSource(modulate ? count : 0);
     std::size_t missingSurface = count;
     std::size_t missingLand = count;
+    std::size_t missingSurveyedLand = count;
+    std::size_t missingCharted = count;
     OGRSpatialReference webMercator;
     if (webMercator.importFromEPSG(3857) != OGRERR_NONE) {
         throw std::runtime_error("Cannot initialize Web Mercator relief projection");
     }
-    for (const auto& source : rasters) {
+    for (std::size_t rank = 0; rank < rasters.size(); ++rank) {
         if (stop.stop_requested()) return {};
-        auto& remaining = source.landOnly ? missingLand : missingSurface;
-        // Detailed ENC or DEM coverage may already fill the whole tile.
-        // Lower-priority sources only supply holes in their own layer.
+        const auto& source = rasters[rank];
+        const bool encoded = source.kind == ReliefRasterKind::encDepth;
+        const bool landDem = source.kind == ReliefRasterKind::landDem;
+        const bool landOnly = !encoded && (landDem || source.landOnly);
+        auto& remaining = encoded ? missingCharted : landDem ? missingSurveyedLand : landOnly ? missingLand : missingSurface;
+        if (!encoded && missingCharted == 0 && (landOnly || !modulate)) continue;
         if (remaining == 0) continue;
         NetCdfCopy netCdf;
         const auto path = source.path.extension() == ".nc" ?
             netCdf.toGeoTiff(source.path, tile.center().x / metersPerDegree, stop) : source.path;
         if (stop.stop_requested()) return {};
         const std::array input{harbor::ElevationRaster{path, source.offsetMeters}};
-        const auto elevations = harbor::sampleElevationRasters(input, webMercator, tile.west - step,
-            -(tile.north + step), step, width, width);
-        auto& target = source.landOnly ? land : grid.elevation;
+        const auto elevations = harbor::sampleElevationRasters(input, webMercator, tile.west - halo * step,
+            -(tile.north + halo * step), step, width, width);
+        auto& target = encoded ? charted : landDem ? surveyedLand : landOnly ? land : regional;
         for (std::size_t i = 0; i < count; ++i) {
             const float value = elevations[i];
-            if (!std::isfinite(target[i]) && std::abs(value) <= maxElevation && (!source.landOnly || value >= 0)) {
+            // A land polygon is stronger evidence than a wet sample from
+            // its own resampled grid or from a less detailed chart.
+            if (encoded && rank >= landPriority[i]) continue;
+            if (!std::isfinite(target[i]) && std::abs(value) <= maxElevation && (!landOnly || value >= 0)) {
                 target[i] = value;
+                if (modulate && !landOnly) (encoded ? chartSource : regionalSource)[i] = &source;
                 --remaining;
             }
         }
     }
-    for (std::size_t i = 0; i < count; ++i) {
-        if (std::isfinite(land[i]) && !(grid.elevation[i] < 0)) grid.elevation[i] = land[i];
+    const auto blended = [&](std::size_t i) {
+        if (std::isfinite(charted[i])) {
+            // Compare curvature, not heights, so vertical datum offsets
+            // cancel. Only adjust wholly submerged overlapping neighborhoods.
+            // Encoded soundings, contours and shoal constraints pin the mesh later.
+            if (!modulate || !(charted[i] < 0 && regional[i] < 0)) return charted[i];
+            const auto water = [](float value) { return std::isfinite(value) && value < 0; };
+            double correction = 0;
+            for (const auto neighbor : {i - 1, i + 1, i - width, i + width}) {
+                if (!water(charted[neighbor]) || !water(regional[neighbor])) return charted[i];
+                // A stencil spanning two files might pick up a datum seam.
+                if (chartSource[neighbor] != chartSource[i] || regionalSource[neighbor] != regionalSource[i]) {
+                    return charted[i];
+                }
+                correction += (static_cast<double>(regional[i]) - regional[neighbor]) -
+                              (static_cast<double>(charted[i]) - charted[neighbor]);
+            }
+            const auto limit = std::min(1.5, -static_cast<double>(charted[i]) * 0.25);
+            return charted[i] + static_cast<float>(std::clamp(correction * 0.35 / 4.0, -limit, limit));
+        }
+        const bool dry = landPriority[i] != std::numeric_limits<std::size_t>::max();
+        if (std::isfinite(surveyedLand[i]) && (dry || surveyedLand[i] > 0 || !(regional[i] < 0))) {
+            return surveyedLand[i];
+        }
+        if (std::isfinite(land[i]) && (dry || !(regional[i] < 0))) return land[i];
+        if (dry && regional[i] < 0) return missing;
+        return regional[i];
+    };
+    const int gridWidth = intervals + 3;
+    ElevationGrid grid{gridWidth, step, {}};
+    grid.elevation.reserve(static_cast<std::size_t>(gridWidth) * gridWidth);
+    for (int y = halo - 1; y <= intervals + halo + 1; ++y) {
+        if (stop.stop_requested()) return {};
+        for (int x = halo - 1; x <= intervals + halo + 1; ++x) {
+            grid.elevation.push_back(blended(static_cast<std::size_t>(y) * width + x));
+        }
     }
     return grid;
 }
@@ -214,18 +318,367 @@ std::vector<Normal> normals(const ElevationGrid& grid, std::stop_token stop) {
     return result;
 }
 
+Face meshFace(const ElevationGrid& grid, Face face) {
+    const auto width = static_cast<std::uint32_t>(grid.width);
+    for (auto& i : face) i = (i / width - 1) * (width - 2) + (i % width - 1);
+    return face;
+}
+
+double cross(Point a, Point b) {
+    return a.x * b.y - a.y * b.x;
+}
+
+std::optional<std::pair<Point, Point>> clippedLine(const ReliefContourSegment& segment, Point origin,
+                                                    double half) {
+    const Point start{std::remainder(segment.start.x - origin.x, worldWidth), segment.start.y - origin.y};
+    const Point offset{std::remainder(segment.end.x - segment.start.x, worldWidth), segment.end.y - segment.start.y};
+    if (!std::isfinite(start.x) || !std::isfinite(start.y) || !std::isfinite(offset.x) ||
+        !std::isfinite(offset.y) || (offset.x == 0 && offset.y == 0)) return std::nullopt;
+
+    double first = 0, last = 1;
+    const auto axis = [&](double coordinate, double delta) {
+        if (delta == 0) return std::abs(coordinate) <= half;
+        const auto [a, b] = std::minmax({(-half - coordinate) / delta, (half - coordinate) / delta});
+        first = std::max(first, a);
+        last = std::min(last, b);
+        return first < last;
+    };
+    if (!axis(start.x, offset.x) || !axis(start.y, offset.y) || first >= last) return std::nullopt;
+    return std::pair{Point{start.x + offset.x * first, start.y + offset.y * first},
+                     Point{start.x + offset.x * last, start.y + offset.y * last}};
+}
+
+constexpr std::size_t maxShorelineVertices = 200'000;
+
+void appendShorelines(ReliefMesh& mesh, std::span<const ReliefContourSegment> shorelines,
+                      std::stop_token stop) {
+    const double half = (mesh.bounds.east - mesh.bounds.west) * 0.5;
+    for (const auto& shoreline : shorelines) {
+        if (stop.stop_requested() || mesh.shorelines.size() >= maxShorelineVertices) return;
+        if (const auto line = clippedLine(shoreline, mesh.origin, half)) {
+            const auto [start, end] = *line;
+            mesh.shorelines.push_back({static_cast<float>(start.x), static_cast<float>(start.y), 0, 0, 0, 1});
+            mesh.shorelines.push_back({static_cast<float>(end.x), static_cast<float>(end.y), 0, 0, 0, 1});
+            mesh.minimumElevation = std::min(mesh.minimumElevation, 0.0F);
+            mesh.maximumElevation = std::max(mesh.maximumElevation, 0.0F);
+        }
+    }
+}
+
+ReliefMesh shorelineWithoutSurface(Bounds tile, std::span<const ReliefContourSegment> shorelines,
+                                  std::stop_token stop) {
+    ReliefMesh mesh{tile, tile.center(), {}, {}};
+    appendShorelines(mesh, shorelines, stop);
+    if (stop.stop_requested() || mesh.shorelines.empty()) return {};
+    return mesh;
+}
+
+// Refine only the grid cells hit by charted observations. Subdividing both
+// faces at a shared edge keeps the regular mesh connected.
+class RefinedSurface {
+public:
+    RefinedSurface(ReliefMesh& mesh, const ElevationGrid& grid)
+        : mesh_(mesh), grid_(grid), side_(grid.width - 3), half_(side_ * grid.step * 0.5) {}
+
+    void add(const ReliefControl& control, bool nominalShoreline = false) {
+        if (!std::isfinite(control.position.x) || !std::isfinite(control.position.y) ||
+            !std::isfinite(control.elevation) || std::abs(control.elevation) > maxElevation) return;
+        constexpr std::size_t maxControls = 16'384;
+        if (measurements_.size() >= maxControls) return;
+
+        auto position = local(control.position);
+        const double margin = grid_.step * tolerance;
+        if (std::abs(position.x) > half_ + margin || std::abs(position.y) > half_ + margin) return;
+        position.x = std::clamp(position.x, -half_, half_);
+        position.y = std::clamp(position.y, -half_, half_);
+
+        const auto hits = locate(position);
+        if (hits.empty()) return;
+        for (const auto& hit : hits) {
+            for (const auto index : hit.face) {
+                const auto& vertex = mesh_.vertices[index];
+                if (std::abs(position.x - vertex.x) <= margin && std::abs(position.y - vertex.y) <= margin) {
+                    apply(index, control, nominalShoreline);
+                    return;
+                }
+            }
+        }
+
+        // Bound dense, sub-pixel samples in one grid square while keeping
+        // the surrounding squares and distant parts of the tile independent.
+        constexpr std::size_t maxFacesPerCell = 256;
+        if (std::ranges::any_of(hits, [&](const Hit& hit) {
+                const auto found = refinements_.find(hit.cell);
+                return found != refinements_.end() && found->second.size() >= maxFacesPerCell;
+            })) return;
+
+        const auto index = static_cast<std::uint32_t>(mesh_.vertices.size());
+        mesh_.vertices.push_back({static_cast<float>(position.x), static_cast<float>(position.y),
+                                  height(hits.front()), 0, 0, 1});
+        apply(index, control, nominalShoreline);
+        for (auto hit = hits.rbegin(); hit != hits.rend(); ++hit) {
+            auto& faces = editCell(hit->cell);
+            faces.erase(faces.begin() + static_cast<std::ptrdiff_t>(hit->index));
+            for (std::size_t edge = 0; edge < 3; ++edge) {
+                if (hit->weights[edge] > tolerance) {
+                    faces.push_back({hit->face[(edge + 1) % 3], hit->face[(edge + 2) % 3], index});
+                }
+            }
+        }
+    }
+
+    void triangulate(std::stop_token stop) {
+        for (int cell = 0; cell < side_ * side_; ++cell) {
+            if (stop.stop_requested()) return;
+            visitCell(cell, [&](const Face& face, std::size_t) {
+                mesh_.indices.insert(mesh_.indices.end(), face.begin(), face.end());
+            });
+        }
+        if (!measurements_.empty()) updateNormals(stop);
+    }
+
+    void pinShorelines(std::span<const ReliefContourSegment> shorelines, std::stop_token stop) {
+        for (const auto& segment : shorelines) {
+            if (stop.stop_requested()) return;
+            const auto line = clippedLine(segment, mesh_.origin, half_);
+            if (!line) continue;
+            const auto [start, end] = *line;
+            const auto pin = [&](double fraction) {
+                const Point point{mesh_.origin.x + std::lerp(start.x, end.x, fraction),
+                                  mesh_.origin.y + std::lerp(start.y, end.y, fraction)};
+                add({point, 0, ReliefControlKind::depth}, true);
+            };
+
+            // Split the end faces first. Each remaining stretch cuts through
+            // a face from edge to edge, so pinning those crossings creates a
+            // continuous zero-height edge along the original shoreline.
+            pin(0);
+            pin(1);
+            for (const auto fraction : edgeCrossings(start, end)) {
+                if (stop.stop_requested()) return;
+                pin(fraction);
+            }
+        }
+    }
+
+private:
+    struct Hit {
+        int cell;
+        std::size_t index;
+        Face face;
+        std::array<double, 3> weights;
+    };
+
+    struct Measurement {
+        bool fixed{};
+        float shallowerLimit{-std::numeric_limits<float>::infinity()};
+    };
+
+    static constexpr double tolerance = 0.00005;
+
+    Point local(Point position) const {
+        return {std::remainder(position.x - mesh_.origin.x, worldWidth), position.y - mesh_.origin.y};
+    }
+
+    Point gridPosition(Point point) const {
+        return {(point.x + half_) / grid_.step, (half_ - point.y) / grid_.step};
+    }
+
+    template<class Visitor>
+    void visitCellsAt(Point point, Visitor visit) const {
+        const auto [x, y] = gridPosition(point);
+        const auto cellAt = [&](double value) {
+            return static_cast<int>(std::floor(std::clamp(value, 0.0, side_ - 1.0)));
+        };
+        for (int row = cellAt(y - tolerance); row <= cellAt(y + tolerance); ++row) {
+            for (int col = cellAt(x - tolerance); col <= cellAt(x + tolerance); ++col) {
+                visit(row * side_ + col);
+            }
+        }
+    }
+
+    std::vector<double> edgeCrossings(Point start, Point end) const {
+        const double length = std::hypot(end.x - start.x, end.y - start.y);
+        if (!(length > 0)) return {};
+        const Point direction{(end.x - start.x) / length, (end.y - start.y) / length};
+        const double margin = grid_.step * 1e-7;
+        const double fractionMargin = margin / length;
+        std::vector<double> gridBreaks{0, 1};
+        const auto addGridBreaks = [&](double a, double b) {
+            const auto [low, high] = std::minmax(a, b);
+            for (int edge = static_cast<int>(std::floor(low)) + 1; edge < high; ++edge) {
+                gridBreaks.push_back((edge - a) / (b - a));
+            }
+        };
+        const auto first = gridPosition(start);
+        const auto last = gridPosition(end);
+        addGridBreaks(first.x, last.x);
+        addGridBreaks(first.y, last.y);
+        std::ranges::sort(gridBreaks);
+
+        std::vector<double> crossings;
+        const auto record = [&](Point displacement) {
+            const double along = (direction.x * displacement.x + direction.y * displacement.y) / length;
+            if (along > fractionMargin && along < 1.0 - fractionMargin) crossings.push_back(along);
+        };
+        const auto visitEdge = [&](std::uint32_t first, std::uint32_t last) {
+            const auto& a = mesh_.vertices[first];
+            const auto& b = mesh_.vertices[last];
+            const Point da{a.x - start.x, a.y - start.y};
+            const Point db{b.x - start.x, b.y - start.y};
+            const double sideA = cross(direction, da);
+            const double sideB = cross(direction, db);
+            if (std::abs(sideA) <= margin) record(da);
+            if (std::abs(sideB) <= margin) record(db);
+            if ((sideA < -margin && sideB > margin) || (sideB < -margin && sideA > margin)) {
+                const double fraction = sideA / (sideA - sideB);
+                record({std::lerp(da.x, db.x, fraction), std::lerp(da.y, db.y, fraction)});
+            }
+        };
+        for (std::size_t i = 1; i < gridBreaks.size(); ++i) {
+            const auto middle = (gridBreaks[i - 1] + gridBreaks[i]) * 0.5;
+            visitCellsAt({std::lerp(start.x, end.x, middle), std::lerp(start.y, end.y, middle)}, [&](int cell) {
+                visitCell(cell, [&](Face face, std::size_t) {
+                    for (std::size_t j = 0; j < face.size(); ++j) visitEdge(face[j], face[(j + 1) % face.size()]);
+                });
+            });
+        }
+        std::ranges::sort(crossings);
+        const auto duplicates = std::ranges::unique(crossings, [fractionMargin](double a, double b) {
+            return b - a <= fractionMargin;
+        });
+        crossings.erase(duplicates.begin(), duplicates.end());
+        return crossings;
+    }
+
+    template<class Visitor>
+    void visitCell(int cell, Visitor visit) const {
+        if (const auto found = refinements_.find(cell); found != refinements_.end()) {
+            const auto& faces = found->second;
+            for (std::size_t i = 0; i < faces.size(); ++i) visit(faces[i], i);
+        } else {
+            std::size_t index = 0;
+            for (const auto face : grid_.faces(cell % side_ + 1, cell / side_ + 1)) {
+                if (grid_.available(face)) visit(meshFace(grid_, face), index++);
+            }
+        }
+    }
+
+    std::vector<Face>& editCell(int cell) {
+        if (const auto found = refinements_.find(cell); found != refinements_.end()) return found->second;
+        std::vector<Face> faces;
+        visitCell(cell, [&](Face face, std::size_t) { faces.push_back(face); });
+        return refinements_.emplace(cell, std::move(faces)).first->second;
+    }
+
+    std::optional<std::array<double, 3>> weights(const Face& face, Point point) const {
+        const auto& a = mesh_.vertices[face[0]];
+        const auto& b = mesh_.vertices[face[1]];
+        const auto& c = mesh_.vertices[face[2]];
+        const Point ab{static_cast<double>(b.x) - a.x, static_cast<double>(b.y) - a.y};
+        const Point ac{static_cast<double>(c.x) - a.x, static_cast<double>(c.y) - a.y};
+        const Point ap{point.x - a.x, point.y - a.y};
+        const double area = cross(ab, ac);
+        if (!(area > grid_.step * grid_.step * 1e-12)) return std::nullopt;
+        const double wb = cross(ap, ac) / area;
+        const double wc = cross(ab, ap) / area;
+        const double wa = 1.0 - wb - wc;
+        if (wa < -tolerance || wb < -tolerance || wc < -tolerance) return std::nullopt;
+        return std::array{wa, wb, wc};
+    }
+
+    std::vector<Hit> locate(Point point) const {
+        std::vector<Hit> hits;
+        visitCellsAt(point, [&](int cell) {
+            visitCell(cell, [&](const Face& face, std::size_t index) {
+                if (auto hit = weights(face, point)) hits.push_back({cell, index, face, *hit});
+            });
+        });
+        return hits;
+    }
+
+    float height(const Hit& hit) const {
+        double elevation = 0;
+        for (std::size_t i = 0; i < 3; ++i) elevation += hit.weights[i] * mesh_.vertices[hit.face[i]].elevation;
+        return static_cast<float>(elevation);
+    }
+
+    void apply(std::uint32_t index, const ReliefControl& control, bool nominalShoreline) {
+        auto& observation = measurements_[index];
+        auto& elevation = mesh_.vertices[index].elevation;
+        if (nominalShoreline) {
+            // An encoded survey observation can coincide with a charted
+            // shoreline. The nominal shoreline should not move it.
+            if (!observation.fixed && !std::isfinite(observation.shallowerLimit)) elevation = 0;
+        } else if (control.kind == ReliefControlKind::depthLimit) {
+            observation.shallowerLimit = std::max(observation.shallowerLimit, control.elevation);
+            elevation = std::max(elevation, observation.shallowerLimit);
+        } else if (!observation.fixed) {
+            // The loader submits the finest chart first. Coarser coincident
+            // observations cannot move a pinned sounding or contour.
+            observation.fixed = true;
+            elevation = std::max(control.elevation, observation.shallowerLimit);
+        }
+        mesh_.minimumElevation = std::min(mesh_.minimumElevation, elevation);
+        mesh_.maximumElevation = std::max(mesh_.maximumElevation, elevation);
+    }
+
+    void updateNormals(std::stop_token stop) {
+        std::vector<Normal> summed(mesh_.vertices.size());
+        for (std::size_t i = 0; i < mesh_.indices.size(); i += 3) {
+            if (stop.stop_requested()) return;
+            const auto a = mesh_.indices[i], b = mesh_.indices[i + 1], c = mesh_.indices[i + 2];
+            const auto& origin = mesh_.vertices[a];
+            const auto edge = [&](std::uint32_t index) -> Normal {
+                const auto& vertex = mesh_.vertices[index];
+                return {static_cast<double>(vertex.x) - origin.x, static_cast<double>(vertex.y) - origin.y,
+                        static_cast<double>(vertex.elevation) - origin.elevation};
+            };
+            const auto [bx, by, bz] = edge(b);
+            const auto [cx, cy, cz] = edge(c);
+            const Normal normal{by * cz - bz * cy, bz * cx - bx * cz, bx * cy - by * cx};
+            for (const auto index : {a, b, c}) {
+                for (std::size_t axis = 0; axis < normal.size(); ++axis) summed[index][axis] += normal[axis];
+            }
+        }
+        for (std::size_t i = 0; i < summed.size(); ++i) {
+            auto& vertex = mesh_.vertices[i];
+            // Regular boundary vertices retain the sampled halo normals so
+            // neighboring tiles shade the same underlying edge.
+            const double margin = grid_.step * tolerance;
+            if (std::abs(vertex.x) >= half_ - margin || std::abs(vertex.y) >= half_ - margin) continue;
+            const auto [nx, ny, nz] = summed[i];
+            if (const double length = std::hypot(nx, ny, nz); length > 0) {
+                vertex.nx = static_cast<float>(nx / length);
+                vertex.ny = static_cast<float>(ny / length);
+                vertex.nz = static_cast<float>(nz / length);
+            }
+        }
+    }
+
+    ReliefMesh& mesh_;
+    const ElevationGrid& grid_;
+    int side_;
+    double half_;
+    std::map<int, std::vector<Face>> refinements_;
+    std::map<std::uint32_t, Measurement> measurements_;
+};
+
 } // namespace
 
 ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters, int gridIntervals,
-                             std::stop_token stop) {
+                             std::stop_token stop, std::span<const ReliefControl> controls,
+                             std::span<const ReliefContourSegment> shorelines,
+                             std::span<const ReliefLandMask> landMasks) {
     const double width = tile.east - tile.west;
     const double height = tile.north - tile.south;
     if (!tile.valid() || width <= 0 || width > worldWidth || std::abs(width - height) > width * 1e-9 ||
         gridIntervals < 1 || gridIntervals > maxGridIntervals) {
         throw std::invalid_argument("Invalid Web Mercator relief tile or grid spacing");
     }
-    if (rasters.empty() || stop.stop_requested()) return {};
-    const auto grid = sample(tile, rasters, gridIntervals, stop);
+    if (stop.stop_requested()) return {};
+    if (rasters.empty()) return shorelineWithoutSurface(tile, shorelines, stop);
+    const auto grid = sample(tile, rasters, gridIntervals, stop, landMasks);
     if (stop.stop_requested()) return {};
     const auto normal = normals(grid, stop);
     if (stop.stop_requested()) return {};
@@ -258,21 +711,17 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
                 static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz)});
         }
     }
-    const auto toMeshIndex = [&](std::uint32_t i) {
-        const auto width = static_cast<std::uint32_t>(grid.width);
-        return (i / width - 1) * (width - 2) + (i % width - 1);
-    };
-    for (int y = 1; y <= gridIntervals; ++y) {
+    RefinedSurface surface(mesh, grid);
+    for (const auto& control : controls) {
         if (stop.stop_requested()) return {};
-        for (int x = 1; x <= gridIntervals; ++x) {
-            for (const auto face : grid.faces(x, y)) {
-                if (grid.available(face)) {
-                    for (const auto index : face) mesh.indices.push_back(toMeshIndex(index));
-                }
-            }
-        }
+        surface.add(control);
     }
-    if (mesh.indices.empty()) return {};
+    surface.pinShorelines(shorelines, stop);
+    surface.triangulate(stop);
+    if (stop.stop_requested()) return {};
+    if (mesh.indices.empty()) return shorelineWithoutSurface(tile, shorelines, stop);
+    appendShorelines(mesh, shorelines, stop);
+    if (stop.stop_requested()) return {};
     return mesh;
 }
 

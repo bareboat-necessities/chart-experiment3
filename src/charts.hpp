@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string_view>
 
 namespace chart {
 
@@ -36,6 +37,12 @@ struct LoadProgress {
 };
 
 std::filesystem::path defaultCacheDirectory();
+
+// Input files used by the chart mesh cache, including sibling updates for a
+// loose cell. The fingerprint lets relief reject edits made after chart load.
+std::vector<std::filesystem::path> encSourceFiles(const EncSource& source);
+std::string encSourcesFingerprint(const std::vector<std::filesystem::path>& paths,
+                                  std::stop_token stop, std::string_view context = {});
 
 // Keep the compiler and atlas for successive loads with the same cache and portrayal settings.
 class ChartLoader {
