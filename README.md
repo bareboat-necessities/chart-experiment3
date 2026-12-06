@@ -79,9 +79,11 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 ./build/chartplotter --cell US5BOSCD --refresh --prepare-only
 ```
 
-`--area` takes west, south, east and north in decimal degrees. The viewer looks up overlapping cell coverage in the NOAA product catalog and starts fitted to that box. Charts appear as they finish preparing, and you can pan or zoom during loading. The catalog and finished cells remain cached if you close the window during preparation. Add `--prepare-only` to cache an area without a desktop, or `--refresh` to fetch a fresh catalog and chart updates.
+`--area` takes west, south, east and north in decimal degrees. The viewer looks up overlapping cell coverage in the NOAA product catalog and starts fitted to that box. Charts appear as they finish preparing, and you can pan or zoom during loading. The catalog and finished cells remain cached if you close the window during preparation. Add `--prepare-only` to cache an area without a desktop, or `--refresh` to fetch a fresh catalog and chart updates. `--refresh` asks the server whether each cached file has changed and downloads only those that have, so unchanged cells keep their prepared meshes. An interrupted cell download or refresh resumes where it stopped on the next run.
 
-While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Moving to a new view reprioritizes the queues. Downloaded ZIPs and prepared meshes remain on disk for later visits.
+While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Cells ahead of the direction of travel, and in the scale band you are zooming toward, rank closer. Moving to a new view reprioritizes the queues. Once the view has been still for a moment, downloads and preparation for cells that have left it stop, and visible cells appear as soon as each is ready. Downloaded ZIPs and prepared meshes remain on disk for later visits.
+
+Prepared charts stay in memory after you move away, up to an eighth of physical memory, between 64 MiB and 1 GiB. Beyond that, the charts shown longest ago are released first. They reload from the disk cache when you return.
 
 Launch without `--area`, `--cell`, `--view`, or a local input to restore the last native NOAA view, including zoom, rotation, and tilt. `--offline` reopens its cached cells and prepared meshes. Supplied chart locations override the saved view. Local-only imports and batch snapshots use the supplied inputs.
 
@@ -95,7 +97,7 @@ The relief mesh follows the finest loaded ENC land and water polygons, including
 
 ENC soundings, depth contours, and known shoal depths constrain the seabed at their charted positions. In overlapping charts, the larger-scale ENC takes precedence. NOAA ETOPO fills gaps and guides the shape between charted depths to soften interpolation ridges. The shoreline's zero height is a display reference. Soundings retain their charted values. [NOAA ETOPO 2022](https://www.ncei.noaa.gov/products/etopo-global-relief-model) · [USGS 3DEP](https://www.usgs.gov/3d-elevation-program)
 
-The relief queue downloads tiles for the visible view first, then nearby tiles by distance within `--prefetch-nm`. ENC downloads take priority. Relief preparation can use visible ENC sources already on disk while nearby downloads continue. Each relief host has one active transfer at a time. Downloaded elevation grids and prepared ENC terrain are cached for offline use. NOAA archives, local exchange-set ZIPs, and loose ENC cells all supply detail. The optional NOAA raster portrayal applies through 60°.
+The relief queue downloads tiles for the visible view first, then nearby tiles by distance within `--prefetch-nm`. ENC downloads take priority. Relief preparation can use visible ENC sources already on disk while nearby downloads continue. Each relief host has one active transfer at a time. Downloaded elevation grids, prepared ENC terrain and finished relief meshes are cached for offline use. A relief tile whose inputs are unchanged reloads from its cached mesh. NOAA archives, local exchange-set ZIPs, and loose ENC cells all supply detail. The optional NOAA raster portrayal applies through 60°.
 
 ```sh
 chartplotter --cell US5BOSCD --rotation 35 --tilt 75
@@ -106,7 +108,7 @@ chartplotter --cell US5BOSCD --rotation 35 --tilt 75 --prepare-only
 
 By default, the chartplotter downloads NOAA ENC cells, prepares their vector geometry locally, and draws it with Vulkan. Local S-57 imports use the same renderer. `--offline` opens downloaded cells and prepared charts from the cache.
 
-Pass `--portrayal noaa` to opt into rendered images from the [NOAA ENC Viewer](https://nauticalcharts.noaa.gov/data/gis-data-and-services.html#enc-display-services). The chartplotter requests these images after the view settles, overlays them on the vector chart, and caches them by extent and pixel dimensions. With `--offline --portrayal noaa`, a cached image can be reopened with the same view and window size.
+Pass `--portrayal noaa` to opt into rendered images from the [NOAA ENC Viewer](https://nauticalcharts.noaa.gov/data/gis-data-and-services.html#enc-display-services). The chartplotter requests these images after the view settles, overlays them on the vector chart, and caches them by extent and pixel dimensions. Each image extends a quarter of the view beyond every edge at the view's exact scale, so pans within that margin need no new request. NOAA's S-52 symbols and text depend on scale, so a zoom requests a new image. With `--offline --portrayal noaa`, a cached image can be reopened with the same view and window size.
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 

@@ -3,6 +3,7 @@
 #include "chart.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stop_token>
 
@@ -66,5 +67,10 @@ ReliefMesh prepareReliefMesh(Bounds tile, std::span<const ReliefRaster> rasters,
                              std::span<const ReliefControl> controls = {},
                              std::span<const ReliefContourSegment> shorelines = {},
                              std::span<const ReliefSurfaceMask> surfaceMasks = {});
+
+// Relief meshes are stored by a key over all their inputs. A missing,
+// damaged or foreign file reads as nothing; writes are atomic.
+std::optional<ReliefMesh> readReliefMesh(const std::filesystem::path& path);
+void writeReliefMesh(const std::filesystem::path& path, const ReliefMesh& mesh);
 
 } // namespace chart

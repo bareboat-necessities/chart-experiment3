@@ -21,6 +21,7 @@
 #include <set>
 #include <stdexcept>
 #include <system_error>
+#include <tuple>
 
 namespace chart {
 namespace {
@@ -294,11 +295,22 @@ std::vector<Record> loadCatalog(const fs::path& directory, bool refresh, bool of
 
     const TemporaryCatalog staged(directory);
     const auto xml = staged.directory / "catalog.xml";
-    downloadNoaaCatalogXml(xml, stop);
+    // Refresh the index only if NOAA changed the catalog since it was built.
+    if (fs::is_regular_file(index) && !downloadNoaaCatalogXml(xml, stop, index)) {
+        try {
+            return readIndex(index, stop);
+        } catch (const std::exception&) {
+            if (stop.stop_requested()) throw;
+        }
+    }
+    if (!fs::is_regular_file(xml)) downloadNoaaCatalogXml(xml, stop);
     auto records = CatalogReader{}.read(xml, stop);
     const auto prepared = staged.directory / "catalog.txt";
     writeIndex(prepared, records, stop);
     fs::rename(prepared, index);
+    std::error_code error;
+    fs::rename(fs::path(xml.string() + ".validator"), fs::path(index.string() + ".validator"), error);
+    if (error) fs::remove(fs::path(index.string() + ".validator"), error);
     return records;
 }
 
@@ -487,13 +499,19 @@ std::vector<std::string> visibleCells(const NoaaViewport& viewport, Bounds bound
 
 NoaaViewSelection nearestCells(Point center, const std::vector<Record>& records,
                                const std::vector<std::string>& visible, const fs::path& downloadDir,
-                               bool offline, std::stop_token stop, unsigned prefetchNm) {
+                               bool offline, std::stop_token stop, unsigned prefetchNm,
+                               unsigned band = 0, NoaaMotion motion = {}) {
+    const double heading = std::hypot(motion.east, motion.north);
     const std::set<std::string_view> visibleIds(visible.begin(), visible.end());
     const double sine = std::sin(center.y * radians);
     const double cosine = std::cos(center.y * radians);
     const double angularRadius = prefetchNm * metresPerNauticalMile / meanEarthRadius;
     const double limit = std::cos(angularRadius);
-    std::map<std::string_view, double> distances;
+    struct Candidate {
+        double negativeCosineDistance;
+        double rank;
+    };
+    std::map<std::string_view, Candidate> distances;
     for (const auto& record : records) {
         checkStop(stop);
         const auto& bounds = record.coverage;
@@ -515,21 +533,33 @@ NoaaViewSelection nearestCells(Point center, const std::vector<Record>& records,
         const double closest = std::clamp(std::atan2(sine, longitudeFactor), south, north);
         const double cosineDistance = std::min(1.0, std::max({proximity(closest), proximity(south), proximity(north)}));
         if (onScreen || cosineDistance >= limit) {
-            const auto [entry, inserted] = distances.try_emplace(record.cell, -cosineDistance);
-            if (!inserted) {
-                entry->second = std::min(entry->second, -cosineDistance);
+            // Rank by distance, scaled down for cells ahead of the motion and
+            // in the band being zoomed toward, and up for cells behind.
+            double rank = std::acos(cosineDistance);
+            if (heading > 0) {
+                const double east = std::remainder(bounds.center().x - center.x, 360.0) * cosine;
+                const double north = bounds.center().y - center.y;
+                if (const double length = std::hypot(east, north); length > 0) {
+                    rank *= 1.0 - 0.5 * (east * motion.east + north * motion.north) / (length * heading);
+                }
+            }
+            const auto cellBand = static_cast<unsigned>(record.cell[2] - '0');
+            if ((motion.zoom > 0 && cellBand > band) || (motion.zoom < 0 && cellBand < band)) rank *= 0.6;
+            const auto [entry, inserted] = distances.try_emplace(record.cell, Candidate{-cosineDistance, rank});
+            if (!inserted && -cosineDistance < entry->second.negativeCosineDistance) {
+                entry->second = {-cosineDistance, rank};
             }
         }
     }
 
-    std::vector<std::pair<double, std::string_view>> ordered;
+    std::vector<std::tuple<double, double, std::string_view>> ordered;
     ordered.reserve(distances.size());
-    for (const auto& [cell, distance] : distances) {
-        ordered.emplace_back(distance, cell);
+    for (const auto& [cell, candidate] : distances) {
+        ordered.emplace_back(candidate.rank, candidate.negativeCosineDistance, cell);
     }
     std::ranges::sort(ordered);
     NoaaViewSelection selection;
-    for (const auto& [negativeCosineDistance, cell] : ordered) {
+    for (const auto& [rank, negativeCosineDistance, cell] : ordered) {
         checkStop(stop);
         if (selection.visible.size() < maxViewportCells && visibleIds.contains(cell)) {
             selection.visible.emplace_back(cell);
@@ -603,14 +633,15 @@ std::vector<std::string> noaaCellsForViewport(const NoaaViewport& viewport, cons
 
 NoaaViewSelection noaaCellsForViewportAndNearby(const NoaaViewport& viewport, const fs::path& cacheDir,
                                                 bool refresh, bool offline, std::stop_token stop,
-                                                unsigned prefetchNm) {
+                                                unsigned prefetchNm, NoaaMotion motion) {
     const auto bounds = areaBounds(viewport.area);
     const auto downloads = cacheDir / "noaa";
     const auto catalog = openCatalog(downloads, refresh, offline, stop);
     const auto& records = *catalog;
     const auto visible = visibleCells(viewport, bounds, records, downloads, offline, stop);
     const auto center = viewport.center ? Point{viewport.center->first, viewport.center->second} : bounds.center();
-    return nearestCells(center, records, visible, downloads, offline, stop, prefetchNm);
+    return nearestCells(center, records, visible, downloads, offline, stop, prefetchNm, viewport.maxUsageBand,
+                        motion);
 }
 
 } // namespace chart

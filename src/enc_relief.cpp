@@ -621,8 +621,12 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
     const auto cache = cacheDirectory / "relief-enc-v6";
     const auto target = cache / (fingerprint + "-" + encSourcesFingerprint({}, stop, selector));
     registerGdalDrivers();
+    const auto key = target.filename().string();
     EncReliefData data;
-    if (loadCache(target, data, stop)) return data;
+    if (loadCache(target, data, stop)) {
+        data.cacheKey = key;
+        return data;
+    }
     if (stop.stop_requested()) return std::nullopt;
     data = {};
 
@@ -668,7 +672,10 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
     if (error) {
         // A concurrent preparation may have published the same snapshot.
         EncReliefData cached;
-        if (loadCache(target, cached, stop)) return cached;
+        if (loadCache(target, cached, stop)) {
+            cached.cacheKey = key;
+            return cached;
+        }
         if (stop.stop_requested()) return std::nullopt;
         std::error_code repair;
         fs::rename(target, temporary.path() / "damaged", repair);
@@ -676,6 +683,7 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
         if (repair) throw std::runtime_error("Cannot publish ENC relief cache: " + repair.message());
     }
     if (hasDepth) data.rasters.push_back({target / "depth.tif", 0, false, ReliefRasterKind::encDepth});
+    data.cacheKey = key;
     return data;
 }
 

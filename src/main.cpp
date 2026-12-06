@@ -27,6 +27,7 @@
 #include <memory>
 #include <numbers>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -792,6 +793,9 @@ void show(const Options& options, chart::PreparationPool& preparation) {
     bool reportedRasterError = false;
     bool reliefReady = false;
     bool reliefWasActive = false;
+    // Rebuilt only when the loaded charts change, not on every frame.
+    std::vector<chart::EncReliefCell> encRelief;
+    bool encReliefStale = true;
     std::vector<std::shared_ptr<const chart::ReliefMesh>> reliefMeshes;
     ChartStats stats;
     chart::LoadProgress progress;
@@ -879,6 +883,7 @@ void show(const Options& options, chart::PreparationPool& preparation) {
                     stats.remove(*old);
                     charts.erase(old);
                     chartsChanged = true;
+                    encReliefStale = true;
                 }
             }
             for (auto& entry : update->charts) {
@@ -886,6 +891,7 @@ void show(const Options& options, chart::PreparationPool& preparation) {
                 if (!initialReady) bounds.push_back(entry.bounds);
                 renderer.addChart(charts.emplace_back(std::move(entry)));
                 chartsChanged = true;
+                encReliefStale = true;
             }
             if (!initialReady && !saved && !requestedView && !update->charts.empty()) {
                 interaction.setHome(chart::combinedBounds(bounds), !moved);
@@ -925,16 +931,22 @@ void show(const Options& options, chart::PreparationPool& preparation) {
         }
         if (relief && initialReady) {
             bool meshesChanged = reliefActive != reliefWasActive;
-            std::vector<chart::EncReliefCell> encRelief;
-            if (reliefActive) {
+            // ENC relief takes a while to prepare, so start it as the view
+            // tilts toward the relief threshold rather than once it crosses.
+            const bool reliefSoon = reliefActive || view.tilt > chart::reliefTiltThreshold - 15.0;
+            if (reliefSoon && encReliefStale) {
+                encRelief.clear();
                 for (const auto& entry : charts) {
                     if (!entry.encSource.path.empty()) {
                         encRelief.push_back({entry.name, entry.bounds, entry.encSource,
                                              entry.compilationScale, entry.usageBand});
                     }
                 }
+                encReliefStale = false;
             }
-            if (relief->requestViewport(view, logical, loader.busy(), true, encRelief)) {
+            if (relief->requestViewport(view, logical, loader.busy(), true,
+                                        reliefSoon ? std::span<const chart::EncReliefCell>(encRelief)
+                                                   : std::span<const chart::EncReliefCell>{})) {
                 reliefReady = false;
             }
             if (auto update = relief->take()) {
@@ -1107,7 +1119,9 @@ void prepare(const Options& options, chart::PreparationPool& preparation) {
                 std::cerr << "Relief unavailable for the initial view\n";
             }
         } else {
-            const auto [extent, width, height] = rasterViewport(view, size, options.width, options.height);
+            // Cache the padded image that a window of this size requests.
+            const auto visible = rasterViewport(view, size, options.width, options.height);
+            const auto [extent, width, height] = chart::padNoaaRaster(visible.bounds, visible.width, visible.height);
             if (!chart::loadNoaaRaster(extent, width, height, options.sources.cacheDirectory, options.sources.offline,
                                       options.sources.refresh)) {
                 throw std::runtime_error("Official NOAA portrayal is unavailable for the initial view");

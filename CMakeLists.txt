@@ -34,7 +34,7 @@ FetchContent_MakeAvailable(experiment2)
 set(PORTRAYAL_SOURCE "${experiment2_SOURCE_DIR}/src")
 
 # Share Experiment 1's raster sampler without building its standalone viewer.
-set(RELIEF_REVISION 348759877b5da6a7dfa3dc03ff7468e231c9c0ce)
+set(RELIEF_REVISION 489b427865371f9c1820612bcf28a2e395e89482)
 FetchContent_Declare(experiment1
     GIT_REPOSITORY https://github.com/bareboat-necessities/chart-experiment1.git
     GIT_TAG "${RELIEF_REVISION}"
@@ -89,6 +89,8 @@ target_link_libraries(chart-data PRIVATE PkgConfig::CHART_DATA PkgConfig::CATALO
 # Bump the mesh generation when the stored format, projection or portrayal changes.
 set(CACHE_VERSION "s57-catalogue-2-${PORTRAYAL_REVISION}")
 target_compile_definitions(chart-data PRIVATE "CHART_CACHE_VERSION=\"${CACHE_VERSION}\"")
+# Bump the relief mesh generation when relief sampling or meshing changes.
+target_compile_definitions(chart-data PRIVATE "RELIEF_MESH_VERSION=\"relief-mesh-1-${RELIEF_REVISION}\"")
 
 add_library(chart-renderer STATIC src/renderer.cpp ${SHADER_HEADERS})
 target_include_directories(chart-renderer PRIVATE "${SHADER_DIR}")

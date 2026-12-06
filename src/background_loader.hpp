@@ -35,13 +35,16 @@ public:
 private:
     struct ViewRequest {
         NoaaViewport viewport;
-        std::chrono::steady_clock::time_point due;
+        std::chrono::steady_clock::time_point requested;
 
         bool operator==(const ViewRequest&) const = default;
     };
 
     void wake();
     void load(PreparationPool& preparation, ChartSources sources, std::stop_token stop);
+    // While a view's work runs, react to the next settled request: cancel the
+    // cells it no longer shows, or all prefetch work.
+    void watch(std::stop_token done, const ChartSources& sources, CellCancellation* cells);
 
     const std::uint32_t wakeEvent_;
     const bool followViewport_;

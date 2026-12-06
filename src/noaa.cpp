@@ -8,11 +8,14 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <system_error>
 
 namespace chart {
@@ -24,31 +27,6 @@ constexpr std::uint64_t maxArchiveBytes = 1ULL << 30;
 constexpr std::uint64_t maxCatalogBytes = 128ULL << 20;
 constexpr std::uint64_t maxExpandedBytes = 3 * maxArchiveBytes;
 constexpr std::size_t maxArchiveEntries = 100'000;
-
-class StagedDownload {
-public:
-    explicit StagedDownload(const fs::path& parent) {
-        fs::create_directories(parent);
-        auto pattern = (parent / ".enc-download-XXXXXX").string();
-        if (mkdtemp(pattern.data()) == nullptr) {
-            throw std::system_error(errno, std::generic_category(), "Create NOAA ENC download staging directory");
-        }
-        dir_ = pattern;
-    }
-
-    StagedDownload(const StagedDownload&) = delete;
-    StagedDownload& operator=(const StagedDownload&) = delete;
-
-    ~StagedDownload() {
-        std::error_code error;
-        fs::remove_all(dir_, error);
-    }
-
-    [[nodiscard]] fs::path file() const { return dir_ / "cell.zip"; }
-
-private:
-    fs::path dir_;
-};
 
 struct DownloadSink {
     std::FILE* file;
@@ -66,8 +44,61 @@ std::size_t writeDownload(char* buffer, std::size_t size, std::size_t count, voi
     return written;
 }
 
+// HTTP validators of one server version of a file.
+struct Validator {
+    std::string etag;
+    std::string lastModified;
+
+    [[nodiscard]] bool empty() const { return etag.empty() && lastModified.empty(); }
+};
+
+struct FetchOptions {
+    long timeoutSeconds{300};
+    const char* accept{};
+    // Append to the destination from this offset, if the server still has the version ifRange names.
+    std::uint64_t resumeFrom{};
+    std::string ifRange;
+    // Ask for the body only if it changed since this version.
+    Validator unless;
+};
+
+struct FetchResult {
+    long status{};
+    Validator validator;
+    std::uint64_t bytes{};
+};
+
+std::string_view trimHeader(std::string_view value) {
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' ')) {
+        value.remove_suffix(1);
+    }
+    return value;
+}
+
+bool headerNamed(std::string_view line, std::string_view name) {
+    return line.size() > name.size() && line[name.size()] == ':' &&
+           std::ranges::equal(line.substr(0, name.size()), name, [](char left, char right) {
+               return std::tolower(static_cast<unsigned char>(left)) == right;
+           });
+}
+
+std::size_t readHeader(char* buffer, std::size_t size, std::size_t count, void* user) {
+    auto& result = *static_cast<FetchResult*>(user);
+    const std::string_view line(buffer, size * count);
+    if (line.starts_with("HTTP/")) {
+        // Redirects and interim responses each start a new header block.
+        result.validator = {};
+    } else if (headerNamed(line, "etag")) {
+        result.validator.etag = trimHeader(line.substr(5));
+    } else if (headerNamed(line, "last-modified")) {
+        result.validator.lastModified = trimHeader(line.substr(14));
+    }
+    return size * count;
+}
+
 void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_t limit, std::stop_token stop,
-               long timeoutSeconds = 300, const char* accept = nullptr) {
+               const FetchOptions& options, FetchResult& outcome) {
     if (stop.stop_requested()) {
         throw std::runtime_error("NOAA download canceled");
     }
@@ -79,13 +110,18 @@ void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_
     if (!transfer) {
         throw std::runtime_error("Cannot allocate NOAA download");
     }
+    if (options.resumeFrom >= limit) {
+        throw std::runtime_error("Partial NOAA download exceeds the size limit");
+    }
     const auto closeFile = [](std::FILE* handle) { std::fclose(handle); };
-    std::unique_ptr<std::FILE, decltype(closeFile)> file(std::fopen(destination.c_str(), "wb"), closeFile);
+    std::unique_ptr<std::FILE, decltype(closeFile)> file(
+        std::fopen(destination.c_str(), options.resumeFrom > 0 ? "ab" : "wb"), closeFile);
     if (!file) {
         throw std::system_error(errno, std::generic_category(), "Open NOAA download file");
     }
     std::array<char, CURL_ERROR_SIZE> error{};
-    DownloadSink sink{file.get(), limit};
+    DownloadSink sink{file.get(), limit - options.resumeFrom};
+    outcome = {};
     curl_easy_setopt(transfer.get(), CURLOPT_URL, url.c_str());
     curl_easy_setopt(transfer.get(), CURLOPT_ERRORBUFFER, error.data());
     curl_easy_setopt(transfer.get(), CURLOPT_USERAGENT, "chart-experiment3/1.0");
@@ -95,17 +131,37 @@ void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_
     curl_easy_setopt(transfer.get(), CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(transfer.get(), CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(transfer.get(), CURLOPT_CONNECTTIMEOUT, 15L);
-    curl_easy_setopt(transfer.get(), CURLOPT_TIMEOUT, timeoutSeconds);
+    curl_easy_setopt(transfer.get(), CURLOPT_TIMEOUT, options.timeoutSeconds);
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_TIME, 30L);
     curl_easy_setopt(transfer.get(), CURLOPT_LOW_SPEED_LIMIT, 512L);
     curl_easy_setopt(transfer.get(), CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(transfer.get(), CURLOPT_ACCEPT_ENCODING, "");
-    curl_easy_setopt(transfer.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(limit));
+    // A resumed range must continue the stored bytes exactly, so ask for no content coding.
+    if (options.resumeFrom == 0) curl_easy_setopt(transfer.get(), CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(transfer.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(sink.limit));
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEFUNCTION, writeDownload);
     curl_easy_setopt(transfer.get(), CURLOPT_WRITEDATA, &sink);
-    const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
-        accept ? curl_slist_append(nullptr, accept) : nullptr, curl_slist_free_all);
-    if (headers) curl_easy_setopt(transfer.get(), CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(transfer.get(), CURLOPT_HEADERFUNCTION, readHeader);
+    curl_easy_setopt(transfer.get(), CURLOPT_HEADERDATA, &outcome);
+    curl_slist* list = nullptr;
+    const auto append = [&](const std::string& header) {
+        if (auto* next = curl_slist_append(list, header.c_str())) list = next;
+        else throw std::runtime_error("Cannot prepare NOAA download headers");
+    };
+    const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
+    try {
+        if (options.accept) append(options.accept);
+        if (options.resumeFrom > 0) {
+            curl_easy_setopt(transfer.get(), CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(options.resumeFrom));
+            if (!options.ifRange.empty()) append("If-Range: " + options.ifRange);
+        }
+        if (!options.unless.etag.empty()) append("If-None-Match: " + options.unless.etag);
+        if (!options.unless.lastModified.empty()) append("If-Modified-Since: " + options.unless.lastModified);
+    } catch (...) {
+        curl_slist_free_all(list);
+        throw;
+    }
+    const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> requestHeaders(list, curl_slist_free_all);
+    if (list) curl_easy_setopt(transfer.get(), CURLOPT_HTTPHEADER, list);
     // Reuse DNS and HTTPS connections on each download worker. Waking the
     // multi handle interrupts a stalled transfer when the viewport moves or closes.
     thread_local const std::unique_ptr<CURLM, decltype(&curl_multi_cleanup)> client(
@@ -118,12 +174,18 @@ void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_
     const std::stop_callback wake(stop, [handle = client.get()] { curl_multi_wakeup(handle); });
     int pending{};
     CURLMcode polled = CURLM_OK;
+    const auto record = [&] {
+        curl_easy_getinfo(transfer.get(), CURLINFO_RESPONSE_CODE, &outcome.status);
+        outcome.bytes = sink.bytes;
+        std::fflush(file.get());
+    };
     while (!stop.stop_requested()) {
         polled = curl_multi_perform(client.get(), &pending);
         if (polled != CURLM_OK || pending == 0) break;
         polled = curl_multi_poll(client.get(), nullptr, 0, 1000, nullptr);
         if (polled != CURLM_OK) break;
     }
+    record();
     if (stop.stop_requested()) throw std::runtime_error("NOAA download canceled");
     if (polled != CURLM_OK) {
         throw std::runtime_error(std::string("Cannot poll NOAA download: ") + curl_multi_strerror(polled));
@@ -135,9 +197,55 @@ void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_
         const char* detail = error[0] ? error.data() : curl_easy_strerror(status);
         throw std::runtime_error("Cannot download " + url + ": " + detail);
     }
-    if (std::fclose(file.release()) != 0 || sink.bytes == 0) {
+    if (options.resumeFrom > 0 && outcome.status != 206 && outcome.status != 304) {
+        throw std::runtime_error("NOAA server did not continue the partial download: " + url);
+    }
+    if (std::fclose(file.release()) != 0 || (sink.bytes == 0 && outcome.status != 304)) {
         throw std::runtime_error("NOAA download is empty or could not be saved: " + url);
     }
+}
+
+void fetchNoaa(const std::string& url, const fs::path& destination, std::uint64_t limit, std::stop_token stop,
+               long timeoutSeconds = 300, const char* accept = nullptr) {
+    FetchOptions options;
+    options.timeoutSeconds = timeoutSeconds;
+    options.accept = accept;
+    FetchResult result;
+    fetchNoaa(url, destination, limit, stop, options, result);
+}
+
+fs::path validatorFile(const fs::path& file) {
+    auto result = file;
+    result += ".validator";
+    return result;
+}
+
+Validator readValidator(const fs::path& file) {
+    std::ifstream input(file);
+    Validator validator;
+    std::getline(input, validator.etag);
+    std::getline(input, validator.lastModified);
+    // Header values never span lines; anything else is a damaged file.
+    const auto safe = [](const std::string& value) {
+        return value.size() < 256 && std::ranges::none_of(value, [](char c) { return c == '\r' || c == '\0'; });
+    };
+    return safe(validator.etag) && safe(validator.lastModified) ? validator : Validator{};
+}
+
+void writeValidator(const fs::path& file, const Validator& validator) {
+    std::error_code error;
+    if (validator.empty()) {
+        fs::remove(file, error);
+        return;
+    }
+    auto partial = file;
+    partial += ".new";
+    {
+        std::ofstream output(partial, std::ios::trunc);
+        output << validator.etag << '\n' << validator.lastModified << '\n';
+        if (!output) return;
+    }
+    fs::rename(partial, file, error);
 }
 
 std::runtime_error archiveError(struct archive* archive, std::string message) {
@@ -231,22 +339,131 @@ std::string normalizeNoaaCell(std::string_view cell) {
     return id;
 }
 
-fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refresh, std::stop_token stop) {
+fs::path downloadNoaaCell(std::string_view cell, const fs::path& dir, bool refresh, std::stop_token stop,
+                          const fs::path& current) {
     const auto id = normalizeNoaaCell(cell);
-    const auto zip = dir / (id + ".zip");
+    const auto directory = dir.empty() ? fs::path(".") : dir;
+    const auto zip = directory / (id + ".zip");
     if (!refresh && fs::is_regular_file(fs::symlink_status(zip))) {
         return zip;
     }
-    const StagedDownload staging(dir.empty() ? fs::path(".") : dir);
-    const auto file = staging.file();
-    fetchNoaa("https://www.charts.noaa.gov/ENCs/" + id + ".zip", file, maxArchiveBytes, stop);
-    validateDownload(file, id, stop);
-    fs::rename(file, zip);
+    fs::create_directories(directory);
+    const auto url = "https://www.charts.noaa.gov/ENCs/" + id + ".zip";
+    // A cancelled transfer leaves its bytes and their server version here, so
+    // the next attempt asks only for the rest. Callers hold the cell's lock.
+    const auto part = directory / (id + ".zip.part");
+    const auto partVersion = validatorFile(part);
+    const auto discardPart = [&] {
+        std::error_code ignored;
+        fs::remove(part, ignored);
+        fs::remove(partVersion, ignored);
+    };
+    FetchOptions options;
+    // A refresh downloads the archive only if NOAA has changed it.
+    const bool conditional = refresh && !current.empty() && fs::is_regular_file(current);
+    if (conditional) options.unless = readValidator(validatorFile(current));
+    std::error_code error;
+    const auto stored = fs::file_size(part, error);
+    const auto version = readValidator(partVersion);
+    if (!error && stored > 0 && !version.empty()) {
+        options.resumeFrom = stored;
+        options.ifRange = version.etag.empty() ? version.lastModified : version.etag;
+    } else {
+        discardPart();
+    }
+
+    FetchResult result;
+    const auto fetch = [&] {
+        try {
+            fetchNoaa(url, part, maxArchiveBytes, stop, options, result);
+        } catch (...) {
+            // Keep what arrived of a full or continued body for a later attempt.
+            if ((result.status == 200 || result.status == 206) && !result.validator.empty()) {
+                writeValidator(partVersion, result.validator);
+            } else if (options.resumeFrom == 0) {
+                discardPart();
+            }
+            throw;
+        }
+    };
+    try {
+        fetch();
+    } catch (...) {
+        // A transport failure keeps the bytes received so far for the next
+        // attempt. Start again only when the server answered without
+        // continuing the stored version.
+        if (options.resumeFrom == 0 || stop.stop_requested() || result.status == 0 || result.status == 206) throw;
+        discardPart();
+        options.resumeFrom = 0;
+        options.ifRange.clear();
+        fetch();
+    }
+    if (result.status == 304) {
+        if (options.resumeFrom == 0) discardPart();
+        if (conditional) return current;
+        throw std::runtime_error("NOAA answered an unconditional download as unchanged: " + url);
+    }
+    try {
+        validateDownload(part, id, stop);
+    } catch (...) {
+        if (stop.stop_requested()) throw;
+        discardPart();
+        if (options.resumeFrom == 0) throw;
+        // The stored bytes did not belong to this version after all; fetch it whole.
+        options.resumeFrom = 0;
+        options.ifRange.clear();
+        fetch();
+        validateDownload(part, id, stop);
+    }
+    fs::rename(part, zip);
+    writeValidator(validatorFile(zip), result.validator);
+    fs::remove(partVersion, error);
     return zip;
 }
 
-void downloadNoaaCatalogXml(const fs::path& destination, std::stop_token stop) {
-    fetchNoaa("https://www.charts.noaa.gov/ENCs/ENCProdCat_19115.xml", destination, maxCatalogBytes, stop);
+void commitNoaaCell(const fs::path& staged, const fs::path& saved) {
+    if (staged == saved) return;
+    fs::rename(staged, saved);
+    std::error_code error;
+    if (fs::exists(validatorFile(staged), error)) {
+        fs::rename(validatorFile(staged), validatorFile(saved), error);
+    } else {
+        fs::remove(validatorFile(saved), error);
+    }
+}
+
+void discardNoaaCell(const fs::path& staged) noexcept {
+    std::error_code ignored;
+    fs::remove(staged, ignored);
+    try {
+        fs::remove(validatorFile(staged), ignored);
+    } catch (...) {
+        // Path construction failed; the leftover validator only costs space.
+    }
+}
+
+bool downloadNoaaCatalogXml(const fs::path& destination, std::stop_token stop, const fs::path& current) {
+    FetchOptions options;
+    if (!current.empty() && fs::is_regular_file(current)) options.unless = readValidator(validatorFile(current));
+    // Receive into a separate file, so an unchanged catalog leaves destination as it was.
+    auto incoming = destination;
+    incoming += ".download";
+    std::error_code error;
+    FetchResult result;
+    try {
+        fetchNoaa("https://www.charts.noaa.gov/ENCs/ENCProdCat_19115.xml", incoming, maxCatalogBytes, stop, options,
+                  result);
+    } catch (...) {
+        fs::remove(incoming, error);
+        throw;
+    }
+    if (result.status == 304) {
+        fs::remove(incoming, error);
+        return false;
+    }
+    fs::rename(incoming, destination);
+    writeValidator(validatorFile(destination), result.validator);
+    return true;
 }
 
 void downloadPortrayalBundle(std::string_view url, const fs::path& destination, std::stop_token stop) {

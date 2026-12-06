@@ -608,7 +608,11 @@ void Renderer::Impl::addChart(const Chart& chart) {
         if (left.chart->usageBand != right.chart->usageBand) {
             return left.chart->usageBand < right.chart->usageBand;
         }
-        return left.chart->compilationScale > right.chart->compilationScale;
+        if (left.chart->compilationScale != right.chart->compilationScale) {
+            return left.chart->compilationScale > right.chart->compilationScale;
+        }
+        // Charts arrive as they finish preparing; keep the draw order stable.
+        return left.chart->name < right.chart->name;
     };
     charts_.insert(std::ranges::upper_bound(charts_, ordered, byScale), std::move(ordered));
 }
