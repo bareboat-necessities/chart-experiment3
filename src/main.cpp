@@ -101,6 +101,7 @@ constexpr std::string_view usage =
     "  --profile                 Report preparation workers and Vulkan timings and allocations\n"
     "  --msaa 1|2|4              Maximum sample count (automatic defaults to 4 for charts, 1 for relief)\n"
     "  --gpu-cache-mib MIB       GPU geometry cache target (default 128)\n"
+    "  --present fifo|mailbox    Queue frames in order (default) or show the newest at each refresh\n"
     "  --download-jobs COUNT     Concurrent NOAA downloads (1–8, default 4)\n"
     "  --prepare-jobs COUNT      Limit CPU workers shared by ENC and relief preparation\n"
     "  --prefetch-nm RADIUS      Nearby ENC and relief download radius (0–500, default 200)\n";
@@ -270,6 +271,15 @@ Options parse(int argc, char** argv) {
             options.rendering.samples = samples;
         } else if (argument == "--gpu-cache-mib") {
             options.rendering.cacheMiB = integer(next(), argument, 8, 2048);
+        } else if (argument == "--present") {
+            const auto mode = next();
+            if (mode == "mailbox") {
+                options.rendering.mailbox = true;
+            } else if (mode == "fifo") {
+                options.rendering.mailbox = false;
+            } else {
+                throw std::invalid_argument("--present requires fifo or mailbox");
+            }
         } else if (argument == "--profile") {
             options.rendering.profile = true;
         } else if (argument == "--download-jobs") {

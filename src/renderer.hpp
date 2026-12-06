@@ -16,6 +16,9 @@ struct RendererOptions {
     // Zero uses the automatic sample count for the current view.
     unsigned samples{};
     unsigned cacheMiB{128};
+    // Present the newest finished frame at each refresh when the surface
+    // supports it, instead of queueing frames in order.
+    bool mailbox{};
     bool profile{};
 };
 
