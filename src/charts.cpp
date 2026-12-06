@@ -217,7 +217,8 @@ private:
 struct StagedNoaaCell {
     StagedNoaaCell(const fs::path& directory, const std::string& id, std::shared_ptr<CacheLock> held,
                    std::stop_token stop)
-        : lock(std::move(held)), temporary(directory), archive(downloadNoaaCell(id, temporary.path(), true, stop)) {}
+        : lock(std::move(held)), temporary(directory),
+          archive(downloadNoaaCell(id, temporary.path(), true, stop, directory / (id + ".zip"))) {}
 
     std::shared_ptr<CacheLock> lock;
     TemporaryDirectory temporary;
@@ -640,9 +641,11 @@ std::optional<Chart> loadNoaa(const ChartSources& sources, const ChartCompiler& 
 
     const auto& zip = staged ? staged->archive : saved;
     const auto key = fingerprint({zip}, stop, {}, sources.cacheDirectory);
+    // A refresh that NOAA answered as unchanged keeps the cached archive, so its mesh still applies.
+    const bool unchanged = staged && staged->archive == saved;
     auto prepare = [&]() -> std::optional<Chart> {
         const auto mesh = meshes / ("noaa-" + cell + '-' + key + ".mesh");
-        if (!sources.refresh) {
+        if (!sources.refresh || unchanged) {
             if (warmOnly && fs::is_regular_file(mesh)) return std::nullopt;
             if (auto cached = compiler.read(mesh)) {
                 return std::move(*cached);
@@ -662,7 +665,8 @@ std::optional<Chart> loadNoaa(const ChartSources& sources, const ChartCompiler& 
     };
     auto result = prepare();
     checkStop(stop);
-    if (staged) fs::rename(staged->archive, saved);
+    // An unchanged refresh returns the cached archive itself.
+    if (staged) commitNoaaCell(staged->archive, saved);
     if (result) result->encSource = {saved, std::nullopt, key};
     return result;
 }

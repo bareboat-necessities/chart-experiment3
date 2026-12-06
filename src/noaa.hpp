@@ -10,9 +10,18 @@
 namespace chart {
 
 std::string normalizeNoaaCell(std::string_view cell);
+// Download a cell's ZIP into dir. An interrupted transfer resumes from
+// <cell>.zip.part on the next call. A refresh with the current cached archive
+// asks NOAA for it only if it changed, and returns current when it did not.
+// Callers hold the cell's cache lock for dir.
 std::filesystem::path downloadNoaaCell(std::string_view cell, const std::filesystem::path& dir, bool refresh,
-                                       std::stop_token stop = {});
-void downloadNoaaCatalogXml(const std::filesystem::path& destination, std::stop_token stop);
+                                       std::stop_token stop = {}, const std::filesystem::path& current = {});
+// Move a refreshed archive and its HTTP validators over the cached copy.
+void commitNoaaCell(const std::filesystem::path& staged, const std::filesystem::path& saved);
+// Returns false, leaving destination untouched, if NOAA reports that the
+// catalog has not changed since the copy whose validators sit beside current.
+bool downloadNoaaCatalogXml(const std::filesystem::path& destination, std::stop_token stop,
+                            const std::filesystem::path& current = {});
 void downloadPortrayalBundle(std::string_view url, const std::filesystem::path& destination, std::stop_token stop);
 void downloadReliefRaster(std::string_view url, const std::filesystem::path& destination, std::stop_token stop);
 inline constexpr std::uint64_t maxNoaaDisplayImageBytes = 40ULL << 20;

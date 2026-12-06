@@ -295,11 +295,22 @@ std::vector<Record> loadCatalog(const fs::path& directory, bool refresh, bool of
 
     const TemporaryCatalog staged(directory);
     const auto xml = staged.directory / "catalog.xml";
-    downloadNoaaCatalogXml(xml, stop);
+    // Refresh the index only if NOAA changed the catalog since it was built.
+    if (fs::is_regular_file(index) && !downloadNoaaCatalogXml(xml, stop, index)) {
+        try {
+            return readIndex(index, stop);
+        } catch (const std::exception&) {
+            if (stop.stop_requested()) throw;
+        }
+    }
+    if (!fs::is_regular_file(xml)) downloadNoaaCatalogXml(xml, stop);
     auto records = CatalogReader{}.read(xml, stop);
     const auto prepared = staged.directory / "catalog.txt";
     writeIndex(prepared, records, stop);
     fs::rename(prepared, index);
+    std::error_code error;
+    fs::rename(fs::path(xml.string() + ".validator"), fs::path(index.string() + ".validator"), error);
+    if (error) fs::remove(fs::path(index.string() + ".validator"), error);
     return records;
 }
 
