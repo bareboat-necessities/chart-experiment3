@@ -16,6 +16,7 @@
 #include <numbers>
 #include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -1728,7 +1729,8 @@ private:
             break;
         case Mark::none: break;
         }
-        if (mark == Mark::buoy || (mark == Mark::mooring && firstCode(feature, "CATMOR") == 7)) {
+        const bool buoy = mark == Mark::buoy || (mark == Mark::mooring && firstCode(feature, "CATMOR") == 7);
+        if (buoy && reliefBuoys_.emplace(point.x, point.y).second) {
             tile.markRelief(ReliefKind::buoy, first);
         }
         if (hazardous) {
@@ -1844,6 +1846,7 @@ private:
 
     Chart chart_;
     std::vector<LabelCandidate> labels_;
+    std::set<std::pair<double, double>> reliefBuoys_;
     std::map<std::tuple<double, double, std::string>, std::size_t> signalLabels_;
     std::vector<DepthObstacle> depthObstacles_;
     std::stop_token stop_;

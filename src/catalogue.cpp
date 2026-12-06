@@ -334,6 +334,9 @@ struct ReliefAnchor {
     bool geographic{};
     bool otherText{};
     bool buoy{};
+    unsigned topmarkSupports{};
+    bool bodyMarked{};
+    bool topmarkMarked{};
 };
 
 std::map<std::pair<float, float>, ReliefAnchor> reliefAnchors(const EncScene& scene) {
@@ -354,8 +357,10 @@ std::map<std::pair<float, float>, ReliefAnchor> reliefAnchors(const EncScene& sc
         // The shared portrayal returns flattened sprites. If unlike text
         // sources share an anchor, omit the label rather than show an aid code.
         anchor.otherText |= !geographic;
-        anchor.buoy |= point.acronym.starts_with("BOY") ||
-                       (point.acronym == "MORFAC" && field("CATMOR") == "7");
+        const bool buoy = point.acronym.starts_with("BOY") ||
+                          (point.acronym == "MORFAC" && field("CATMOR") == "7");
+        anchor.buoy |= buoy;
+        anchor.topmarkSupports += buoy || point.acronym.starts_with("BCN") || point.acronym == "LITFLT";
     }
     return anchors;
 }
@@ -370,9 +375,8 @@ struct CatalogueCompiler::Impl {
               std::move(engine.image.rgba), engine.image.width, engine.image.height, engine.colors.color("NODTA")})) {
         for (const auto& [name, symbol] : engine.symbols) {
             if (name.starts_with("$G_") || name.starts_with("$M_")) labels.emplace(symbol.u0, symbol.v0);
-            if (name.starts_with("BOY") || name.starts_with("TOPMAR")) {
-                buoySprites.emplace(symbol.u0, symbol.v0);
-            }
+            if (name.starts_with("BOY")) buoyBodies.emplace(symbol.u0, symbol.v0);
+            if (name.starts_with("TOPMAR")) topmarks.emplace(symbol.u0, symbol.v0);
         }
         for (const auto* name : {"LANDA", "LANDF", "DEPIT", "DEPVS", "DEPMS", "DEPMD", "DEPDW"}) {
             if (const auto fill = engine.colors.color(name)) reliefFills.insert(fill);
@@ -382,7 +386,8 @@ struct CatalogueCompiler::Impl {
     PortrayalAtlas engine;
     std::shared_ptr<const SymbolAtlas> pixels;
     std::set<std::pair<float, float>> labels;
-    std::set<std::pair<float, float>> buoySprites;
+    std::set<std::pair<float, float>> buoyBodies;
+    std::set<std::pair<float, float>> topmarks;
     std::set<std::uint32_t> reliefFills;
 };
 
@@ -414,7 +419,7 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
         addFogLabels(scene);
     }
     if (!portrayal.showSoundings) scene.soundings.clear();
-    const auto anchors = reliefAnchors(scene);
+    auto anchors = reliefAnchors(scene);
     const auto baseTriangles = scene.triangles.size();
     std::vector<SymbolInstance> symbols;
     const auto stats = portray(scene, impl_->engine, symbols, settings, settings.chart_one);
@@ -456,9 +461,17 @@ Chart CatalogueCompiler::compile(const std::filesystem::path& base, const Portra
         }
         std::optional<ReliefKind> relief;
         if (const auto anchor = anchors.find({symbol.x, symbol.y}); anchor != anchors.end()) {
-            if (text && anchor->second.geographic && !anchor->second.otherText) {
+            auto& candidate = anchor->second;
+            if (text && candidate.geographic && !candidate.otherText) {
                 relief = ReliefKind::geographicLabel;
-            } else if (anchor->second.buoy && impl_->buoySprites.contains(glyph)) {
+            } else if (candidate.buoy && !candidate.bodyMarked && impl_->buoyBodies.contains(glyph)) {
+                candidate.bodyMarked = true;
+                relief = ReliefKind::buoy;
+            } else if (candidate.buoy && candidate.topmarkSupports == 1 && !candidate.topmarkMarked &&
+                       impl_->topmarks.contains(glyph)) {
+                // The shared engine lays out one body per record. Keep an
+                // optional topmark only when its support is unambiguous.
+                candidate.topmarkMarked = true;
                 relief = ReliefKind::buoy;
             }
         }
