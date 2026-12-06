@@ -110,7 +110,15 @@ Pass `--portrayal noaa` to opt into rendered images from the [NOAA ENC Viewer](h
 
 Use `--prepare-only --portrayal noaa --size 1280x800` to cache the first official view without opening a window. Open later with the same chart selection and size to reuse it.
 
-The native renderer builds the [Experiment 2 portrayal engine at revision `6944ca3`](https://github.com/bareboat-necessities/chart-experiment2/commit/6944ca32cee3f29a27fcad5416cdc1616c4ed55a). The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
+The native renderer builds the [Experiment 2 portrayal engine at revision `6903c13`](https://github.com/bareboat-necessities/chart-experiment2/commit/6903c1394c865ce932f063c7910ad3a4119e151c). The signed IHO S-101 2.1.0 catalogue is downloaded and its hash verified on first use. The first use also compiles the catalogue's Lua rules to bytecode and stores them, with its patterns and palettes, in a prepared bundle in the cache. Later runs read the bundle and do not open the catalogue ZIP again. Pass `--catalogue /path/to/Signed101_PC_2.1.0.zip` to prepare with a local copy. Once the default catalogue and charts are cached, native views run offline. Selecting explicit native portrayal or custom portrayal settings requires the catalogue.
+
+To make the one catalogue download and all preparation happen up front, run:
+
+```sh
+./build/chartplotter --prepare-catalogue
+```
+
+It downloads the catalogue if needed, compiles its rules and builds the symbol atlas for every palette, then exits. After that, portrayal needs no network access, for any palette. Add `--offline` to prepare from a catalogue already in the cache, or `--catalogue FILE` to prepare from a local copy.
 
 | Setting | Effect |
 | --- | --- |

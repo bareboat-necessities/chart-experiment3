@@ -41,8 +41,11 @@ std::filesystem::path defaultCacheDirectory();
 // Input files used by the chart mesh cache, including sibling updates for a
 // loose cell. The fingerprint lets relief reject edits made after chart load.
 std::vector<std::filesystem::path> encSourceFiles(const EncSource& source);
+// With a cache directory, digests are remembered by file identity (device,
+// inode, size, modification time), so unchanged files are not read again.
 std::string encSourcesFingerprint(const std::vector<std::filesystem::path>& paths,
-                                  std::stop_token stop, std::string_view context = {});
+                                  std::stop_token stop, std::string_view context = {},
+                                  const std::filesystem::path& cacheDirectory = {});
 
 // Keep the compiler and atlas for successive loads with the same cache and portrayal settings.
 class ChartLoader {

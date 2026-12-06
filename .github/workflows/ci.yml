@@ -83,6 +83,13 @@ jobs:
           cache="$work_dir/cache"
           plotter=/usr/bin/chartplotter
 
+          # Download the catalogue and prepare every palette once, up front.
+          env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
+            --prepare-catalogue --cache-dir "$cache" 2>&1 | tee "$work_dir/catalogue.log"
+          grep -Fq '(3 atlas(es) built' "$work_dir/catalogue.log"
+          env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
+            --prepare-catalogue --offline --cache-dir "$cache" 2>&1 | tee "$work_dir/catalogue-again.log"
+          grep -Fq '(0 atlas(es) built' "$work_dir/catalogue-again.log"
           env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
             --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/cold.log"
           grep -Fq 'Preprocessing US5BOSCD.000' "$work_dir/cold.log"
@@ -94,6 +101,13 @@ jobs:
             printf '%s\n' 'The offline run rebuilt the prepared chart.' >&2
             exit 1
           fi
+          # The prepared bundle and atlases portray another palette without the catalogue ZIP.
+          mv "$cache/portrayal/Signed101_PC_2.1.0.zip" "$work_dir/catalogue.zip"
+          env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
+            --offline --palette night --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/night.log"
+          grep -Fq 'Preprocessing US5BOSCD.000' "$work_dir/night.log"
+          grep -Fq ' 0 rule errors' "$work_dir/night.log"
+          mv "$work_dir/catalogue.zip" "$cache/portrayal/Signed101_PC_2.1.0.zip"
           env -u DISPLAY -u WAYLAND_DISPLAY "$plotter" \
             --offline --symbols simplified --cell US5BOSCD --cache-dir "$cache" --prepare-only 2>&1 | tee "$work_dir/simplified.log"
           grep -Fq 'Preprocessing US5BOSCD.000' "$work_dir/simplified.log"

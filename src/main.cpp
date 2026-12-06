@@ -1,5 +1,6 @@
 #include "background_loader.hpp"
 #include "cache.hpp"
+#include "catalogue.hpp"
 #include "charts.hpp"
 #include "navigation.hpp"
 #include "noaa.hpp"
@@ -16,6 +17,7 @@
 #include <SDL_vulkan.h>
 
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
@@ -50,6 +52,7 @@ struct Options {
     int frames{};
     std::optional<unsigned> preparationJobs;
     bool prepareOnly{};
+    bool prepareCatalogue{};
     bool help{};
     bool explicitSize{};
 };
@@ -59,7 +62,7 @@ constexpr std::string_view usage =
     "Usage: chartplotter [--area WEST,SOUTH,EAST,NORTH] [--cell CELL]...\n"
     "                    [--cache-dir DIR] [--refresh | --offline] [--portrayal noaa|native]\n"
     "                    [--view WEST,SOUTH,EAST,NORTH] [--rotation DEGREES] [--tilt DEGREES]\n"
-    "                    [--catalogue FILE]\n"
+    "                    [--catalogue FILE] [--prepare-catalogue]\n"
     "                    [--prepare-only] [--size WIDTHxHEIGHT] [--frames N] [--snapshot FILE.png]\n"
     "                    [INPUT.000 | INPUT.zip | DIRECTORY]...\n"
     "\n"
@@ -73,6 +76,8 @@ constexpr std::string_view usage =
     "--portrayal noaa enables downloads of rendered NOAA ENC Viewer images.\n"
     "--portrayal native requires the IHO catalogue for vector portrayal.\n"
     "--catalogue uses a local copy of the pinned IHO portrayal ZIP.\n"
+    "--prepare-catalogue downloads the IHO catalogue if needed, compiles its rules and\n"
+    "  builds every palette's symbol atlas, then exits. Later runs need no network for portrayal.\n"
     "--offline uses downloaded charts and local inputs without network access.\n"
     "--prepare-only builds the cache without opening a window.\n"
     "--snapshot writes a PNG of the rendered Vulkan frame after chart preparation and exits.\n"
@@ -156,6 +161,10 @@ chart::ChartPalette palette(std::string_view name) {
     if (name == "dusk") return chart::ChartPalette::dusk;
     if (name == "night") return chart::ChartPalette::night;
     throw std::invalid_argument("--palette requires day, dusk or night");
+}
+
+bool hasSources(const chart::ChartSources& sources) {
+    return sources.area || !sources.noaaCells.empty() || !sources.localInputs.empty();
 }
 
 Options parse(int argc, char** argv) {
@@ -274,6 +283,8 @@ Options parse(int argc, char** argv) {
             options.sources.offline = true;
         } else if (argument == "--prepare-only") {
             options.prepareOnly = true;
+        } else if (argument == "--prepare-catalogue") {
+            options.prepareCatalogue = true;
         } else if (argument == "--frames") {
             options.frames = integer(next(), argument, 1, 100000);
         } else if (argument == "--snapshot") {
@@ -301,6 +312,11 @@ Options parse(int argc, char** argv) {
     if (options.sources.refresh && options.sources.offline) {
         throw std::invalid_argument("Choose one of --refresh and --offline");
     }
+    if (options.prepareCatalogue &&
+        (hasSources(options.sources) || options.prepareOnly || !options.snapshot.empty() || options.sources.refresh)) {
+        throw std::invalid_argument("--prepare-catalogue cannot be combined with chart inputs, --refresh, "
+                                    "--prepare-only or --snapshot");
+    }
     if (options.prepareOnly && !options.snapshot.empty()) {
         throw std::invalid_argument("--snapshot cannot be used with --prepare-only");
     }
@@ -315,10 +331,6 @@ Options parse(int argc, char** argv) {
         options.sources.cacheDirectory = chart::defaultCacheDirectory();
     }
     return options;
-}
-
-bool hasSources(const chart::ChartSources& sources) {
-    return sources.area || !sources.noaaCells.empty() || !sources.localInputs.empty();
 }
 
 bool cachedNoaaArchive(const std::filesystem::path& cacheDirectory, const std::string& cell) {
@@ -1112,6 +1124,15 @@ int main(int argc, char** argv) {
         const auto options = parse(argc, argv);
         if (options.help) {
             std::cout << usage;
+            return 0;
+        }
+        if (options.prepareCatalogue) {
+            const auto started = std::chrono::steady_clock::now();
+            const auto built = chart::prepareCatalogue(options.sources.cacheDirectory, options.sources.catalogue,
+                                                       options.sources.offline);
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
+            std::cout << "Portrayal catalogue prepared in " << (options.sources.cacheDirectory / "portrayal").string()
+                      << " (" << built << " atlas(es) built, " << elapsed.count() << " s)\n";
             return 0;
         }
         chart::PreparationPool preparation(options.preparationJobs.value_or(chart::preparationWorkerCount()));

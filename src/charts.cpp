@@ -10,6 +10,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -31,6 +32,7 @@
 #include <syncstream>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 
 namespace chart {
@@ -75,11 +77,14 @@ public:
         }
         try {
             const int mode = stop.stop_possible() ? LOCK_EX | LOCK_NB : LOCK_EX;
+            // Retry quickly at first: most holders finish a cache read within a few milliseconds.
+            auto delay = std::chrono::microseconds(500);
             while (::flock(descriptor_, mode) != 0) {
                 const int error = errno;
                 checkStop(stop);
                 if (error == EWOULDBLOCK) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    std::this_thread::sleep_for(delay);
+                    delay = std::min<std::chrono::microseconds>(delay * 2, std::chrono::milliseconds(20));
                 } else if (error != EINTR) {
                     throw std::system_error(error, std::generic_category(), "Lock chart cache");
                 }
@@ -334,8 +339,7 @@ std::vector<fs::path> localCellUpdates(const fs::path& base) {
     return inputs;
 }
 
-std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop,
-                        std::string_view context = {}) {
+std::string hashSources(const std::vector<fs::path>& paths, std::stop_token stop, std::string_view context) {
     using Digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
     Digest digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
@@ -384,6 +388,84 @@ std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop
     return key;
 }
 
+// Identity of the inputs as the file system reports it. Equal identities mean
+// the files were not rewritten, so their stored digest still applies.
+std::optional<std::string> sourceIdentity(const std::vector<fs::path>& paths, std::string_view context) {
+    std::string identity = "sources-v1\n";
+    identity += context;
+    for (const auto& path : paths) {
+        struct stat info {};
+        if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return std::nullopt;
+        const auto modified = static_cast<long long>(info.st_mtim.tv_sec) * 1'000'000'000LL + info.st_mtim.tv_nsec;
+        identity += '\n';
+        identity += path.filename().string();
+        identity += '\0';
+        for (const auto value : {static_cast<unsigned long long>(info.st_dev),
+                                 static_cast<unsigned long long>(info.st_ino),
+                                 static_cast<unsigned long long>(info.st_size),
+                                 static_cast<unsigned long long>(modified)}) {
+            identity += ' ';
+            identity += std::to_string(value);
+        }
+    }
+    return identity;
+}
+
+bool hexDigest(std::string_view text) {
+    return text.size() == 64 && text.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+// A whole-file SHA-256 of a large ZIP is slow on a Raspberry Pi, and loads ran
+// it on every start and again after preparation. Keep each digest in memory
+// and in the cache, keyed by the files' identity, so unchanged sources are
+// hashed once. The digest itself is unchanged, so existing mesh caches remain valid.
+std::string fingerprint(const std::vector<fs::path>& paths, std::stop_token stop, std::string_view context = {},
+                        const fs::path& cacheDirectory = {}) {
+    if (paths.empty()) return hashSources(paths, stop, context);
+    const auto identity = sourceIdentity(paths, context);
+    if (!identity) return hashSources(paths, stop, context);
+
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::string> remembered;
+    {
+        const std::scoped_lock lock(mutex);
+        if (const auto found = remembered.find(*identity); found != remembered.end()) return found->second;
+    }
+    fs::path stored;
+    if (!cacheDirectory.empty()) {
+        stored = cacheDirectory / "fingerprints" / hashSources({}, stop, *identity);
+        std::ifstream input(stored);
+        std::string digest;
+        if (input >> digest && hexDigest(digest)) {
+            const std::scoped_lock lock(mutex);
+            remembered.insert_or_assign(*identity, digest);
+            return digest;
+        }
+    }
+    auto digest = hashSources(paths, stop, context);
+    // Remember the digest only if the files did not change while being read.
+    if (sourceIdentity(paths, context) != identity) return digest;
+    {
+        const std::scoped_lock lock(mutex);
+        remembered.insert_or_assign(*identity, digest);
+    }
+    if (!stored.empty()) {
+        std::error_code error;
+        fs::create_directories(stored.parent_path(), error);
+        auto partial = stored;
+        partial += ".partial-" + std::to_string(::getpid()) + "-" +
+                   std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        if (!error) {
+            std::ofstream output(partial, std::ios::trunc);
+            output << digest << '\n';
+            output.close();
+            if (output) fs::rename(partial, stored, error);
+            if (!output || error) fs::remove(partial, error);
+        }
+    }
+    return digest;
+}
+
 bool simplifiedSymbols(const NativePortrayalOptions& portrayal) {
     return portrayal.simplified_symbols.value_or(false);
 }
@@ -418,7 +500,7 @@ std::string portrayalKey(const NativePortrayalOptions& portrayal, std::string_vi
     }
     if (portrayal.labelScale != 100) key << ":labels=" << portrayal.labelScale;
     if (!portrayal.showSoundings) key << ":soundings=off";
-    return fingerprint({}, stop, key.str());
+    return hashSources({}, stop, key.str());
 }
 
 bool chartOneCell(const fs::path& path) {
@@ -457,7 +539,8 @@ PortrayalSettings settingsFor(const NativePortrayalOptions& options, const fs::p
 
 class ChartCompiler {
 public:
-    ChartCompiler(const ChartSources& sources, std::stop_token stop) : portrayal_(sources.portrayal) {
+    ChartCompiler(const ChartSources& sources, std::stop_token stop)
+        : portrayal_(sources.portrayal), cacheDirectory_(sources.cacheDirectory) {
         checkStop(stop);
         const auto cache = sources.cacheDirectory / "meshes" / CHART_CACHE_VERSION;
         try {
@@ -476,6 +559,7 @@ public:
     }
 
     const fs::path& meshes() const { return meshes_; }
+    const fs::path& cacheDirectory() const { return cacheDirectory_; }
     bool basicPortrayal() const { return !catalogue_; }
 
     std::optional<Chart> read(const fs::path& mesh) const {
@@ -499,6 +583,7 @@ public:
 
 private:
     NativePortrayalOptions portrayal_;
+    fs::path cacheDirectory_;
     std::optional<CatalogueCompiler> catalogue_;
     fs::path meshes_;
 };
@@ -525,7 +610,7 @@ std::optional<Chart> loadNoaa(const ChartSources& sources, const ChartCompiler& 
     }
 
     const auto& zip = staged ? staged->archive : saved;
-    const auto key = fingerprint({zip}, stop);
+    const auto key = fingerprint({zip}, stop, {}, sources.cacheDirectory);
     auto prepare = [&]() -> std::optional<Chart> {
         const auto mesh = meshes / ("noaa-" + cell + '-' + key + ".mesh");
         if (!sources.refresh) {
@@ -554,7 +639,7 @@ std::optional<Chart> loadNoaa(const ChartSources& sources, const ChartCompiler& 
 }
 
 Chart loadLocalCell(const fs::path& source, const ChartCompiler& compiler, std::stop_token stop) {
-    const std::string key = fingerprint(localCellUpdates(source), stop);
+    const std::string key = fingerprint(localCellUpdates(source), stop, {}, compiler.cacheDirectory());
     const auto mesh = compiler.meshes() / ("cell-" + key + ".mesh");
     const CacheLock lock(mesh.string() + ".lock", stop);
     if (auto cached = compiler.read(mesh)) {
@@ -562,7 +647,7 @@ Chart loadLocalCell(const fs::path& source, const ChartCompiler& compiler, std::
         return std::move(*cached);
     }
     auto result = compiler.compile(source, stop);
-    if (fingerprint(localCellUpdates(source), stop) != key) {
+    if (fingerprint(localCellUpdates(source), stop, {}, compiler.cacheDirectory()) != key) {
         throw std::runtime_error("ENC cell changed during preprocessing: " + source.string());
     }
     writeCache(mesh, result);
@@ -573,7 +658,7 @@ Chart loadLocalCell(const fs::path& source, const ChartCompiler& compiler, std::
 std::vector<Chart> loadLocalArchive(const fs::path& source, const ChartCompiler& compiler,
                                     PreparationPool& pool, std::stop_token stop) {
     const auto& meshes = compiler.meshes();
-    const std::string key = fingerprint({source}, stop);
+    const std::string key = fingerprint({source}, stop, {}, compiler.cacheDirectory());
     const auto group = meshes / ("archive-" + key);
     const CacheLock lock(group.string() + ".lock", stop);
     std::ifstream manifest(group / "count");
@@ -618,7 +703,7 @@ std::vector<Chart> loadLocalArchive(const fs::path& source, const ChartCompiler&
     if (result.empty()) {
         throw std::runtime_error("ENC archive contains no base cells: " + source.string());
     }
-    if (fingerprint({source}, stop) != key) {
+    if (fingerprint({source}, stop, {}, compiler.cacheDirectory()) != key) {
         throw std::runtime_error("ENC archive changed during preprocessing: " + source.string());
     }
     std::ofstream newManifest(assembled / "count");
@@ -674,8 +759,8 @@ std::vector<fs::path> encSourceFiles(const EncSource& source) {
 }
 
 std::string encSourcesFingerprint(const std::vector<fs::path>& paths, std::stop_token stop,
-                                  std::string_view context) {
-    return fingerprint(paths, stop, context);
+                                  std::string_view context, const fs::path& cacheDirectory) {
+    return fingerprint(paths, stop, context, cacheDirectory);
 }
 
 fs::path defaultCacheDirectory() {

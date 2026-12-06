@@ -616,7 +616,7 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
 
     const auto selector = std::string(cell) + "#" +
         (source.archiveIndex ? std::to_string(*source.archiveIndex) : std::string{});
-    const auto fingerprint = encSourcesFingerprint(files, stop);
+    const auto fingerprint = encSourcesFingerprint(files, stop, {}, cacheDirectory);
     if (!source.fingerprint.empty() && fingerprint != source.fingerprint) return std::nullopt;
     const auto cache = cacheDirectory / "relief-enc-v6";
     const auto target = cache / (fingerprint + "-" + encSourcesFingerprint({}, stop, selector));
@@ -660,7 +660,7 @@ std::optional<EncReliefData> prepareEncRelief(const fs::path& cacheDirectory, st
     if (stop.stop_requested() ||
         (!hasDepth && data.controls.empty() && data.shorelines.empty() && data.coverageWkb.empty() &&
          data.landWkb.empty() && data.waterWkb.empty()) ||
-        encSourcesFingerprint(files, stop) != fingerprint || !saveObservations(bundle, data, hasDepth, stop)) {
+        encSourcesFingerprint(files, stop, {}, cacheDirectory) != fingerprint || !saveObservations(bundle, data, hasDepth, stop)) {
         return std::nullopt;
     }
     std::error_code error;
