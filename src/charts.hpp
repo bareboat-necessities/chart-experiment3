@@ -7,9 +7,12 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace chart {
 
@@ -47,14 +50,35 @@ std::string encSourcesFingerprint(const std::vector<std::filesystem::path>& path
                                   std::stop_token stop, std::string_view context = {},
                                   const std::filesystem::path& cacheDirectory = {});
 
+// Lets a viewport change cancel the NOAA cells of a batch that it no longer
+// shows while the rest of the batch keeps preparing. A cancelled cell stays
+// cancelled for the batch; a later batch prepares it again if needed. Thread safe.
+class CellCancellation {
+public:
+    explicit CellCancellation(const std::vector<std::string>& cells);
+
+    // Cancel every cell of the batch not in keep, including cells that have not started.
+    void keepOnly(const std::vector<std::string>& keep);
+    [[nodiscard]] bool cancelled(const std::string& cell) const;
+    // A token that stops when the cell is cancelled.
+    [[nodiscard]] std::stop_token token(const std::string& cell) const;
+
+private:
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, std::stop_source> cells_;
+    std::unordered_set<std::string> cancelled_;
+};
+
 // Keep the compiler and atlas for successive loads with the same cache and portrayal settings.
 class ChartLoader {
 public:
     explicit ChartLoader(PreparationPool& pool);
     ~ChartLoader();
 
+    // Cells cancelled through cancellation are skipped quietly.
     void stream(const ChartSources& sources, const std::function<void(Chart)>& onChart,
-                const std::function<void(LoadProgress)>& onProgress, std::stop_token stop);
+                const std::function<void(LoadProgress)>& onProgress, std::stop_token stop,
+                CellCancellation* cancellation = nullptr);
     void warmNoaa(const ChartSources& sources, const std::vector<std::string>& cells,
                   const std::function<void(const std::string&)>& onWarmed, std::stop_token stop);
 

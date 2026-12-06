@@ -81,7 +81,9 @@ To install the plotter locally, run `cmake --install build --prefix "$HOME/.loca
 
 `--area` takes west, south, east and north in decimal degrees. The viewer looks up overlapping cell coverage in the NOAA product catalog and starts fitted to that box. Charts appear as they finish preparing, and you can pan or zoom during loading. The catalog and finished cells remain cached if you close the window during preparation. Add `--prepare-only` to cache an area without a desktop, or `--refresh` to fetch a fresh catalog and chart updates.
 
-While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Moving to a new view reprioritizes the queues. Downloaded ZIPs and prepared meshes remain on disk for later visits.
+While navigating NOAA charts, the viewer loads ENC cells for the current view and zoom first. It then downloads and prepares cells whose coverage comes within 200 nautical miles of the view center, nearest first. Cells ahead of the direction of travel, and in the scale band you are zooming toward, rank closer. Moving to a new view reprioritizes the queues. Once the view has been still for a moment, downloads and preparation for cells that have left it stop, and visible cells appear as soon as each is ready. Downloaded ZIPs and prepared meshes remain on disk for later visits.
+
+Prepared charts stay in memory after you move away, up to an eighth of physical memory, between 64 MiB and 1 GiB. Beyond that, the charts shown longest ago are released first. They reload from the disk cache when you return.
 
 Launch without `--area`, `--cell`, `--view`, or a local input to restore the last native NOAA view, including zoom, rotation, and tilt. `--offline` reopens its cached cells and prepared meshes. Supplied chart locations override the saved view. Local-only imports and batch snapshots use the supplied inputs.
 

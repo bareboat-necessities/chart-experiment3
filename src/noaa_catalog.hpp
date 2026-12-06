@@ -41,10 +41,19 @@ std::vector<std::string> noaaCellsForArea(const NoaaArea& area, const std::files
 NoaaViewport noaaViewport(View view, Point logicalSize);
 std::vector<std::string> noaaCellsForViewport(const NoaaViewport& viewport, const std::filesystem::path& cacheDir,
                                              bool refresh, bool offline, std::stop_token stop = {});
-// Select viewport cells and additional coverage within a radius of its center, nearest first.
+// Recent movement of the view, used to rank nearby cells for prefetch.
+struct NoaaMotion {
+    double east{}; // Direction of travel over the ground, in any unit. Zero when still.
+    double north{};
+    int zoom{}; // Positive while zooming in, negative while zooming out.
+};
+
+// Select viewport cells and additional coverage within a radius of its center.
+// Nearby cells come nearest first, with cells ahead of the motion and in the
+// band the view is zooming toward ranked closer.
 NoaaViewSelection noaaCellsForViewportAndNearby(const NoaaViewport& viewport,
                                                 const std::filesystem::path& cacheDir,
                                                 bool refresh, bool offline, std::stop_token stop = {},
-                                                unsigned prefetchNm = 200);
+                                                unsigned prefetchNm = 200, NoaaMotion motion = {});
 
 } // namespace chart
