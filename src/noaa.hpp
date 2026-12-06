@@ -18,6 +18,8 @@ std::filesystem::path downloadNoaaCell(std::string_view cell, const std::filesys
                                        std::stop_token stop = {}, const std::filesystem::path& current = {});
 // Move a refreshed archive and its HTTP validators over the cached copy.
 void commitNoaaCell(const std::filesystem::path& staged, const std::filesystem::path& saved);
+// Remove a staged archive that was not committed, with its HTTP validators.
+void discardNoaaCell(const std::filesystem::path& staged) noexcept;
 // Returns false, leaving destination untouched, if NOAA reports that the
 // catalog has not changed since the copy whose validators sit beside current.
 bool downloadNoaaCatalogXml(const std::filesystem::path& destination, std::stop_token stop,

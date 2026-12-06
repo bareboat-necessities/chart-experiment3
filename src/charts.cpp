@@ -214,17 +214,42 @@ private:
     std::size_t generation_{};
 };
 
+// A refresh downloads into <cell>.refresh beside the cached archive, under the
+// cell's lock. An interrupted transfer leaves its partial file there for the
+// next refresh to resume. An archive staged there is removed unless committed.
+class RefreshStaging {
+public:
+    RefreshStaging(const fs::path& directory, const std::string& id)
+        : path_(directory / (id + ".refresh")), archive_(path_ / (id + ".zip")) {
+        fs::create_directories(path_);
+    }
+    ~RefreshStaging() {
+        discardNoaaCell(archive_);
+        // Succeeds only once no partial download remains.
+        std::error_code ignored;
+        fs::remove(path_, ignored);
+    }
+    RefreshStaging(const RefreshStaging&) = delete;
+    RefreshStaging& operator=(const RefreshStaging&) = delete;
+    const fs::path& path() const { return path_; }
+
+private:
+    fs::path path_;
+    fs::path archive_;
+};
+
 struct StagedNoaaCell {
     // A conditional refresh returns the cached archive if NOAA has not
     // changed it. Replacing a damaged archive downloads it whole.
     StagedNoaaCell(const fs::path& directory, const std::string& id, std::shared_ptr<CacheLock> held,
                    std::stop_token stop, bool conditional)
-        : lock(std::move(held)), temporary(directory),
-          archive(downloadNoaaCell(id, temporary.path(), true, stop,
+        : lock(std::move(held)), staging(directory, id),
+          archive(downloadNoaaCell(id, staging.path(), true, stop,
                                    conditional ? directory / (id + ".zip") : fs::path{})) {}
 
+    // Declared first, so the lock is released after the staging directory is cleaned.
     std::shared_ptr<CacheLock> lock;
-    TemporaryDirectory temporary;
+    RefreshStaging staging;
     fs::path archive;
 };
 

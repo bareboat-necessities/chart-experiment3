@@ -791,8 +791,10 @@ private:
         for (const auto& raster : input.rasters) {
             struct stat info {};
             if (::stat(raster.path.c_str(), &info) != 0) return std::nullopt;
+            // The change time identifies a replaced raster even if its size and modification time match.
             key << '|' << raster.path.string() << ':' << info.st_size << ':' << info.st_mtim.tv_sec << '.'
-                << info.st_mtim.tv_nsec << ':' << raster.offsetMeters << ':' << raster.landOnly << ':'
+                << info.st_mtim.tv_nsec << ':' << info.st_ctim.tv_sec << '.' << info.st_ctim.tv_nsec << ':'
+                << raster.offsetMeters << ':' << raster.landOnly << ':'
                 << static_cast<int>(raster.kind);
         }
         for (const auto& layer : input.enc) {

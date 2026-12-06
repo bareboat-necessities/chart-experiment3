@@ -432,6 +432,16 @@ void commitNoaaCell(const fs::path& staged, const fs::path& saved) {
     }
 }
 
+void discardNoaaCell(const fs::path& staged) noexcept {
+    std::error_code ignored;
+    fs::remove(staged, ignored);
+    try {
+        fs::remove(validatorFile(staged), ignored);
+    } catch (...) {
+        // Path construction failed; the leftover validator only costs space.
+    }
+}
+
 bool downloadNoaaCatalogXml(const fs::path& destination, std::stop_token stop, const fs::path& current) {
     FetchOptions options;
     if (!current.empty() && fs::is_regular_file(current)) options.unless = readValidator(validatorFile(current));

@@ -26,6 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <thread>
+#include <utility>
 
 namespace chart {
 namespace {
@@ -96,16 +97,40 @@ std::string fileIdentity(const fs::path& path) {
     if (::stat(path.c_str(), &status) != 0) {
         throw std::runtime_error("Cannot read NOAA NetCDF relief grid " + path.string());
     }
+    // Copying or touching a file cannot set its change time, so a replaced
+    // download always has a new identity.
     return std::to_string(status.st_size) + "-" + std::to_string(status.st_mtim.tv_sec) + "." +
-           std::to_string(status.st_mtim.tv_nsec);
+           std::to_string(status.st_mtim.tv_nsec) + "-" + std::to_string(status.st_ctim.tv_sec) + "." +
+           std::to_string(status.st_ctim.tv_nsec);
 }
+
+// A converted grid. When the download's directory cannot be written, the
+// conversion is a temporary file kept only while one mesh samples it.
+class ConvertedGrid {
+public:
+    ConvertedGrid() = default;
+    ConvertedGrid(fs::path path, bool temporary) : path_(std::move(path)), temporary_(temporary) {}
+    ConvertedGrid(ConvertedGrid&& other) noexcept
+        : path_(std::move(other.path_)), temporary_(std::exchange(other.temporary_, false)) {}
+    ConvertedGrid& operator=(ConvertedGrid&&) = delete;
+    ~ConvertedGrid() {
+        if (!temporary_) return;
+        std::error_code ignored;
+        fs::remove(path_, ignored);
+    }
+    const fs::path& path() const { return path_; }
+
+private:
+    fs::path path_;
+    bool temporary_{};
+};
 
 // Experiment 1 samples GeoTIFF or HGT. ERDDAP serves signed NOAA elevation
 // samples in NetCDF, so copy the numeric band and georeference it. The copy
-// is kept beside the download, named by the download's size and modification
-// time, and reused until the download is replaced, instead of being converted
-// again for every mesh built from it.
-fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::stop_token stop) {
+// is kept beside the download, named by the download's size, modification and
+// change times, and reused until the download is replaced, instead of being
+// converted again for every mesh built from it.
+ConvertedGrid netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::stop_token stop) {
     registerGdalDrivers();
     const auto identity = fileIdentity(source);
     constexpr std::array<const char*, 2> drivers{"netCDF", nullptr};
@@ -126,11 +151,16 @@ fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::st
     auto output = source;
     output += "." + identity + suffix;
     std::error_code error;
-    if (fs::is_regular_file(output, error)) return output;
-
+    if (fs::is_regular_file(output, error)) return {output, false};
+    // A read-only cache converts into the system temporary directory for each mesh.
+    const auto directory = source.has_parent_path() ? source.parent_path() : fs::path{"."};
+    const bool shared = ::access(directory.c_str(), W_OK) == 0;
+    const auto unique = ".partial-" + std::to_string(::getpid()) + "-" +
+                        std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
     auto partial = output;
-    partial += ".partial-" + std::to_string(::getpid()) + "-" +
-               std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    partial += unique;
+    // Experiment 1 recognizes GeoTIFF rasters by their extension.
+    if (!shared) partial = fs::temp_directory_path() / (source.filename().string() + "." + identity + unique + suffix);
     const auto discard = [&] { fs::remove(partial, error); };
     const auto progress = [](double, const char*, void* token) {
         return static_cast<int>(!static_cast<const std::stop_token*>(token)->stop_requested());
@@ -170,6 +200,7 @@ fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::st
         discard();
         throw std::runtime_error("NOAA NetCDF relief grid changed while converting " + source.string());
     }
+    if (!shared) return {partial, true};
     fs::rename(partial, output, error);
     if (error) {
         discard();
@@ -185,7 +216,7 @@ fs::path netCdfAsGeoTiff(const fs::path& source, double targetLongitude, std::st
             fs::remove(entry.path(), ignored);
         }
     }
-    return output;
+    return {output, false};
 }
 
 // Match the diagonal and area-weighted face normals in Experiment 1's Surface.
@@ -297,8 +328,11 @@ ElevationGrid sample(Bounds tile, std::span<const ReliefRaster> rasters, int int
         auto& remaining = encoded ? missingCharted : landDem ? missingSurveyedLand : landOnly ? missingLand : missingSurface;
         if (!encoded && missingCharted == 0 && (landOnly || !modulate)) continue;
         if (remaining == 0) continue;
-        const auto path = source.path.extension() == ".nc" ?
-            netCdfAsGeoTiff(source.path, tile.center().x / metersPerDegree, stop) : source.path;
+        std::optional<ConvertedGrid> converted;
+        if (source.path.extension() == ".nc") {
+            converted.emplace(netCdfAsGeoTiff(source.path, tile.center().x / metersPerDegree, stop));
+        }
+        const auto& path = converted ? converted->path() : source.path;
         if (stop.stop_requested()) return {};
         const std::array input{harbor::ElevationRaster{path, source.offsetMeters}};
         const auto elevations = harbor::sampleElevationRasters(input, webMercator, tile.west - halo * step,
@@ -978,7 +1012,7 @@ std::optional<ReliefMesh> readReliefMesh(const fs::path& path) {
     const char* cursor = bytes.data() + reliefMeshMagic.size() + sizeof(header);
     const auto take = [&](auto& values, std::uint64_t count) {
         values.resize(count);
-        std::memcpy(values.data(), cursor, count * sizeof(values[0]));
+        if (count != 0) std::memcpy(values.data(), cursor, count * sizeof(values[0]));
         cursor += count * sizeof(values[0]);
     };
     take(mesh.vertices, header.vertexCount);
