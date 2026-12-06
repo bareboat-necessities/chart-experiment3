@@ -14,17 +14,17 @@ NoaaViewLoader::NoaaViewLoader(std::filesystem::path cache, bool offline, bool r
     : cache_(std::move(cache)), offline_(offline), refresh_(refresh), wakeEvent_(wakeEvent),
       worker_([this](std::stop_token stop) { run(stop); }) {}
 
-bool NoaaViewLoader::request(Bounds bounds, std::uint32_t width, std::uint32_t height) {
+bool NoaaViewLoader::request(Bounds visible, std::uint32_t width, std::uint32_t height) {
     const std::lock_guard lock(mutex_);
-    if (view_ && view_->width == width && view_->height == height &&
-        view_->bounds.west == bounds.west && view_->bounds.south == bounds.south &&
-        view_->bounds.east == bounds.east && view_->bounds.north == bounds.north) {
+    // The image shown, or still loading, keeps serving while it covers the view.
+    if (view_ && noaaRasterCovers({view_->bounds, view_->width, view_->height}, visible, width, height)) {
         return false;
     }
+    const auto [bounds, paddedWidth, paddedHeight] = padNoaaRaster(visible, width, height);
 
     constexpr auto settle = std::chrono::milliseconds(200);
     const auto due = std::chrono::steady_clock::now() + (offline_ ? std::chrono::milliseconds(0) : settle);
-    view_ = Request{bounds, width, height, ++generation_, due};
+    view_ = Request{bounds, paddedWidth, paddedHeight, ++generation_, due};
     update_.reset();
     downloadStop_.request_stop();
     changed_.notify_one();

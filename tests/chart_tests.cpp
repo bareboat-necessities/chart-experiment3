@@ -1,6 +1,7 @@
 #include "cache.hpp"
 #include "navigation.hpp"
 #include "noaa_catalog.hpp"
+#include "noaa_raster.hpp"
 
 #include <array>
 #include <cmath>
@@ -323,6 +324,44 @@ void testCache(const fs::path& path) {
 
 } // namespace
 
+void testNoaaRasterPadding() {
+    // A 1280 by 800 pixel view at 10 m per pixel off Boston.
+    const chart::Bounds visible{-7911400.0, 5209000.0, -7898600.0, 5217000.0};
+    const auto padded = chart::padNoaaRaster(visible, 1280, 800);
+    expect(chart::noaaRasterCovers(padded, visible, 1280, 800), "Padded NOAA image does not cover its view");
+    expect(close((padded.bounds.east - padded.bounds.west) / padded.width, 10.0) &&
+               close((padded.bounds.north - padded.bounds.south) / padded.height, 10.0),
+           "Padded NOAA image changed the portrayal scale");
+    expect(padded.width >= 1280 + 2 * 320 && padded.height >= 800 + 2 * 200 &&
+               padded.width % 128 == 0 && padded.height % 128 == 0,
+           "NOAA image padding is not a quarter view on each side on the pixel grid");
+    expect(static_cast<std::uint64_t>(padded.width) * padded.height <= chart::maxNoaaRasterPixels,
+           "Padded NOAA image exceeds the pixel limit");
+
+    // A small pan stays within the image and snaps to the same request.
+    const chart::Bounds panned{visible.west + 900.0, visible.south - 400.0, visible.east + 900.0,
+                               visible.north - 400.0};
+    expect(chart::noaaRasterCovers(padded, panned, 1280, 800), "Small pan left the padded NOAA image");
+    const auto again = chart::padNoaaRaster({visible.west + 30.0, visible.south, visible.east + 30.0,
+                                             visible.north}, 1280, 800);
+    expect(again.width == padded.width && again.height == padded.height &&
+               again.bounds.west == padded.bounds.west && again.bounds.north == padded.bounds.north,
+           "Nearby views do not share the snapped NOAA request");
+
+    // A pan past the padding, or a zoom, needs another image.
+    const chart::Bounds far{visible.west + 6000.0, visible.south, visible.east + 6000.0, visible.north};
+    expect(!chart::noaaRasterCovers(padded, far, 1280, 800), "Distant pan reused the NOAA image");
+    const chart::Bounds zoomed{visible.west + 100.0, visible.south + 100.0, visible.east - 100.0,
+                               visible.north - 100.0};
+    expect(!chart::noaaRasterCovers(padded, zoomed, 1280, 800), "Zoomed view reused the NOAA image");
+
+    // Without room in the limits the view is requested exactly.
+    const chart::Bounds wide{-7930000.0, 5200000.0, -7930000.0 + 3840.0 * 4, 5200000.0 + 2160.0 * 4};
+    const auto full = chart::padNoaaRaster(wide, 3840, 2160);
+    expect(full.width == 3840 && full.height == 2160 && full.bounds.west == wide.west,
+           "NOAA image padding exceeded the size limits");
+}
+
 int main() {
     std::string temp = (fs::temp_directory_path() / "chart-tests-XXXXXX").string();
     if (::mkdtemp(temp.data()) == nullptr) {
@@ -332,6 +371,7 @@ int main() {
     try {
         testNavigation();
         testOrientation();
+        testNoaaRasterPadding();
         testNoaaSession(fs::path(temp) / "session");
         testCache(fs::path(temp) / "cache.mesh");
         testNoaaArea(fs::path(temp));

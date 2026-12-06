@@ -5,8 +5,10 @@
 #include <openssl/sha.h>
 #include <png.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cmath>
 #include <charconv>
 #include <cstdlib>
 #include <stdexcept>
@@ -118,6 +120,56 @@ Raster decodePng(const fs::path& path, Bounds bounds, std::uint32_t width, std::
 }
 
 } // namespace
+
+NoaaRasterExtent padNoaaRaster(Bounds visible, std::uint32_t width, std::uint32_t height) {
+    const NoaaRasterExtent exact{visible, width, height};
+    if (!supportedViewport(visible, width, height)) {
+        return exact;
+    }
+    constexpr double limit = worldWidth / 2.0;
+    constexpr double grid = 128.0; // Pixels.
+    const double unitX = (visible.east - visible.west) / width;
+    const double unitY = (visible.north - visible.south) / height;
+    // A quarter of the view on each side is about 2.25 times the pixels; the
+    // server renders that in about 1.3 times the time of the view alone.
+    for (const double fraction : {0.25, 0.125, 0.0}) {
+        const double padX = std::ceil(width * fraction) * unitX;
+        const double padY = std::ceil(height * fraction) * unitY;
+        const double stepX = grid * unitX;
+        const double stepY = grid * unitY;
+        const double west = std::max(-limit, std::floor((visible.west - padX) / stepX) * stepX);
+        const double south = std::max(-limit, std::floor((visible.south - padY) / stepY) * stepY);
+        const auto columns = static_cast<std::uint32_t>(
+            std::floor((std::min(limit, std::ceil((visible.east + padX) / stepX) * stepX) - west) / unitX + 0.5));
+        const auto rows = static_cast<std::uint32_t>(
+            std::floor((std::min(limit, std::ceil((visible.north + padY) / stepY) * stepY) - south) / unitY + 0.5));
+        const NoaaRasterExtent padded{{west, south, std::min(limit, west + columns * unitX),
+                                       std::min(limit, south + rows * unitY)},
+                                      columns, rows};
+        if (supportedViewport(padded.bounds, columns, rows) &&
+            noaaRasterCovers(padded, visible, width, height)) {
+            return padded;
+        }
+    }
+    return exact;
+}
+
+bool noaaRasterCovers(const NoaaRasterExtent& image, Bounds visible, std::uint32_t width,
+                      std::uint32_t height) {
+    if (image.width == 0 || image.height == 0 || width == 0 || height == 0) {
+        return false;
+    }
+    const auto same = [](double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(a, b); };
+    const double unitX = (visible.east - visible.west) / width;
+    const double unitY = (visible.north - visible.south) / height;
+    // Allow rounding in the padded edges, a small fraction of one pixel.
+    const double slackX = 1e-3 * unitX;
+    const double slackY = 1e-3 * unitY;
+    return same((image.bounds.east - image.bounds.west) / image.width, unitX) &&
+           same((image.bounds.north - image.bounds.south) / image.height, unitY) &&
+           image.bounds.west <= visible.west + slackX && image.bounds.east >= visible.east - slackX &&
+           image.bounds.south <= visible.south + slackY && image.bounds.north >= visible.north - slackY;
+}
 
 std::optional<Raster> loadNoaaRaster(Bounds bounds, std::uint32_t width, std::uint32_t height,
                                     const fs::path& cacheDirectory, bool offline, bool refresh,

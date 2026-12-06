@@ -1119,7 +1119,9 @@ void prepare(const Options& options, chart::PreparationPool& preparation) {
                 std::cerr << "Relief unavailable for the initial view\n";
             }
         } else {
-            const auto [extent, width, height] = rasterViewport(view, size, options.width, options.height);
+            // Cache the padded image that a window of this size requests.
+            const auto visible = rasterViewport(view, size, options.width, options.height);
+            const auto [extent, width, height] = chart::padNoaaRaster(visible.bounds, visible.width, visible.height);
             if (!chart::loadNoaaRaster(extent, width, height, options.sources.cacheDirectory, options.sources.offline,
                                       options.sources.refresh)) {
                 throw std::runtime_error("Official NOAA portrayal is unavailable for the initial view");

@@ -17,6 +17,7 @@ struct NoaaViewUpdate {
     std::string error;
 };
 
+// Each image is padded beyond the view, so pans within it need no request.
 // Jobs are coalesced while the view moves. Completed images are transferred to
 // the window thread via take(), with an SDL user event to wake a waiting window.
 class NoaaViewLoader {
@@ -25,7 +26,8 @@ public:
     ~NoaaViewLoader() = default;
     void cancel() { worker_.request_stop(); }
 
-    bool request(Bounds bounds, std::uint32_t width, std::uint32_t height);
+    // Returns true when a new image is needed for the visible extent.
+    bool request(Bounds visible, std::uint32_t width, std::uint32_t height);
     void suspend();
     std::optional<NoaaViewUpdate> take();
 
