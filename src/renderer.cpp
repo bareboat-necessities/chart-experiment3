@@ -293,8 +293,17 @@ double millis(Clock::duration duration) { return std::chrono::duration<double, s
 
 struct Profile {
     std::size_t frames{}, draws{}, gpuFrames{};
-    double cpu{}, wait{}, tiles{}, record{}, present{}, gpu{};
+    double cpu{}, wait{}, tiles{}, record{}, present{}, gpu{}, slowest{};
     VkDeviceSize geometry{}, staging{}, multisample{};
+};
+
+// A render pass and its pipelines for one attachment configuration.
+struct PipelineSet {
+    VkFormat format{VK_FORMAT_UNDEFINED};
+    VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
+    VkFormat depth{VK_FORMAT_UNDEFINED};
+    VkRenderPass renderPass{};
+    VkPipeline chart{}, raster{}, relief{}, reliefLine{}, reliefFill{};
 };
 
 struct OrderedChart {
@@ -424,6 +433,7 @@ private:
     [[nodiscard]] VkSampleCountFlagBits sampleCount(VkFormat format, VkExtent2D extent) const;
     [[nodiscard]] VkFormat depthFormat(VkSampleCountFlagBits samples, VkExtent2D extent) const;
     void createPipeline(VkFormat format);
+    void destroyPipelines(PipelineSet& set) const;
     void createDrawPipeline(VkFormat format, DrawPass pass, VkPipeline& output) const;
     bool createAttachment(AttachmentImage& attachment, VkFormat format, VkImageUsageFlags usage,
                           VkImageAspectFlags aspect);
@@ -431,6 +441,10 @@ private:
     void destroyImages();
     bool recreateSwapchain(int width, int height);
     void createImages();
+    void createFramebuffers();
+    void destroyFramebuffers();
+    void chooseAttachments();
+    void rebuildAttachments();
     void createBuffer(Buffer& buffer, VkDeviceSize capacity, BufferPurpose purpose) const;
     [[nodiscard]] std::unique_ptr<Texture> createTexture(VkExtent2D extent,
                                                         std::span<const std::uint8_t> rgba) const;
@@ -439,6 +453,7 @@ private:
     void selectTiles(View view, int width, int height);
     void prepareGeometry();
     ResidentTile uploadTile(const Tile& tile);
+    Page* recyclePage(VkDeviceSize size);
     void releaseUnusedPages();
     void recordUploads(Frame& frame);
     void releaseCompletedTextures();
@@ -513,6 +528,13 @@ private:
     AttachmentImage multisampleColor_;
     AttachmentImage depth_;
     bool swapchainDirty_{true};
+    bool attachmentsDirty_{};
+    bool mailboxReported_{};
+    // Attachment configuration of the active pipelines, and inactive sets kept for reuse.
+    VkFormat pipelineFormat_{VK_FORMAT_UNDEFINED};
+    VkSampleCountFlagBits pipelineSamples_{VK_SAMPLE_COUNT_1_BIT};
+    VkFormat pipelineDepth_{VK_FORMAT_UNDEFINED};
+    std::vector<PipelineSet> pipelineSets_;
     std::vector<VisibleTile> visible_;
     std::size_t reliefAreaCount_{};
     std::optional<View> selectedView_;
@@ -533,12 +555,10 @@ Renderer::Impl::~Impl() {
         if (options_.profile) printProfile(millis(Clock::now() - start));
         vkDestroyQueryPool(device_, timestamps_, nullptr);
         destroyImages();
-        vkDestroyPipeline(device_, pipeline_, nullptr);
-        vkDestroyPipeline(device_, rasterPipeline_, nullptr);
-        vkDestroyPipeline(device_, reliefPipeline_, nullptr);
-        vkDestroyPipeline(device_, reliefLinePipeline_, nullptr);
-        vkDestroyPipeline(device_, reliefFillPipeline_, nullptr);
-        vkDestroyRenderPass(device_, renderPass_, nullptr);
+        PipelineSet active{{}, {}, {}, renderPass_, pipeline_, rasterPipeline_, reliefPipeline_,
+                           reliefLinePipeline_, reliefFillPipeline_};
+        destroyPipelines(active);
+        for (auto& set : pipelineSets_) destroyPipelines(set);
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
         vkDestroyPipelineLayout(device_, rasterLayout_, nullptr);
         vkDestroyPipelineLayout(device_, reliefLayout_, nullptr);
@@ -835,19 +855,52 @@ VkFormat Renderer::Impl::depthFormat(VkSampleCountFlagBits samples, VkExtent2D e
     return VK_FORMAT_UNDEFINED;
 }
 
+void Renderer::Impl::destroyPipelines(PipelineSet& set) const {
+    for (auto pipeline : {set.chart, set.raster, set.relief, set.reliefLine, set.reliefFill}) {
+        vkDestroyPipeline(device_, pipeline, nullptr);
+    }
+    vkDestroyRenderPass(device_, set.renderPass, nullptr);
+    set = {};
+}
+
 void Renderer::Impl::createPipeline(VkFormat format) {
-    vkDestroyPipeline(device_, pipeline_, nullptr);
-    vkDestroyPipeline(device_, rasterPipeline_, nullptr);
-    vkDestroyPipeline(device_, reliefPipeline_, nullptr);
-    vkDestroyPipeline(device_, reliefLinePipeline_, nullptr);
-    vkDestroyPipeline(device_, reliefFillPipeline_, nullptr);
-    vkDestroyRenderPass(device_, renderPass_, nullptr);
+    // Callers have waited for the device. Keep the outgoing set: tilting back
+    // and forth across the relief threshold alternates between two sets.
+    if (renderPass_) {
+        pipelineSets_.push_back({pipelineFormat_, pipelineSamples_, pipelineDepth_, renderPass_, pipeline_,
+                                 rasterPipeline_, reliefPipeline_, reliefLinePipeline_, reliefFillPipeline_});
+    }
     pipeline_ = {};
     rasterPipeline_ = {};
     reliefPipeline_ = {};
     reliefLinePipeline_ = {};
     reliefFillPipeline_ = {};
     renderPass_ = {};
+    pipelineFormat_ = format;
+    pipelineSamples_ = samples_;
+    pipelineDepth_ = depthFormat_;
+    const auto cached = std::ranges::find_if(pipelineSets_, [&](const PipelineSet& set) {
+        return set.format == format && set.samples == samples_ && set.depth == depthFormat_;
+    });
+    if (cached != pipelineSets_.end()) {
+        renderPass_ = cached->renderPass;
+        pipeline_ = cached->chart;
+        rasterPipeline_ = cached->raster;
+        reliefPipeline_ = cached->relief;
+        reliefLinePipeline_ = cached->reliefLine;
+        reliefFillPipeline_ = cached->reliefFill;
+        pipelineSets_.erase(cached);
+        if ((pendingRaster_ || activeRaster_) && !rasterPipeline_) {
+            createDrawPipeline(format, DrawPass::raster, rasterPipeline_);
+        }
+        return;
+    }
+    // A surface format change leaves sets for the old format unusable.
+    std::erase_if(pipelineSets_, [&](PipelineSet& set) {
+        if (set.format == format) return false;
+        destroyPipelines(set);
+        return true;
+    });
 
     VkAttachmentDescription colorAttachment{};
     colorAttachment.format = format;
@@ -1017,15 +1070,22 @@ void Renderer::Impl::createDrawPipeline(VkFormat format, DrawPass pass, VkPipeli
           "Vulkan chart pipeline creation");
 }
 
+void Renderer::Impl::destroyFramebuffers() {
+    for (auto& image : images_) {
+        vkDestroyFramebuffer(device_, image.framebuffer, nullptr);
+        image.framebuffer = {};
+    }
+    destroyAttachment(multisampleColor_);
+    destroyAttachment(depth_);
+}
+
 void Renderer::Impl::destroyImages() {
+    destroyFramebuffers();
     for (auto& image : images_) {
         vkDestroySemaphore(device_, image.presentReady, nullptr);
-        vkDestroyFramebuffer(device_, image.framebuffer, nullptr);
         vkDestroyImageView(device_, image.view, nullptr);
     }
     images_.clear();
-    destroyAttachment(multisampleColor_);
-    destroyAttachment(depth_);
     vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = {};
 }
@@ -1047,6 +1107,7 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
     if (swapchain_) {
         check(vkDeviceWaitIdle(device_), "Vulkan swapchain retirement");
         completedSerial_ = serial_;
+        destroyFramebuffers();
         destroyImages();
     }
     const auto surfaceFormat = selectFormat(surfaceFormats(physical_, surface_));
@@ -1082,28 +1143,57 @@ bool Renderer::Impl::recreateSwapchain(int width, int height) {
         }
     }
     info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    if (options_.mailbox) {
+        const auto modes = enumerate<VkPresentModeKHR>([&](auto* count, auto* values) {
+            return vkGetPhysicalDeviceSurfacePresentModesKHR(physical_, surface_, count, values);
+        }, "Vulkan present mode query");
+        if (std::ranges::find(modes, VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) {
+            info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        } else if (!mailboxReported_) {
+            std::clog << "Vulkan mailbox presentation unavailable; using FIFO\n";
+            mailboxReported_ = true;
+        }
+    }
     info.clipped = VK_TRUE;
     const auto result = vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain_);
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         return false;
     }
     check(result, "Vulkan swapchain creation");
-    auto samples = sampleCount(surfaceFormat.format, extent);
-    auto depth = reliefEnabled_ ? depthFormat(samples, extent) : VK_FORMAT_UNDEFINED;
+    format_ = surfaceFormat.format;
+    extent_ = extent;
+    chooseAttachments();
+    createImages();
+    createFramebuffers();
+    swapchainDirty_ = false;
+    attachmentsDirty_ = false;
+    return true;
+}
+
+void Renderer::Impl::chooseAttachments() {
+    auto samples = sampleCount(format_, extent_);
+    auto depth = reliefEnabled_ ? depthFormat(samples, extent_) : VK_FORMAT_UNDEFINED;
     if (reliefEnabled_ && depth == VK_FORMAT_UNDEFINED) {
-        depth = depthFormat(VK_SAMPLE_COUNT_1_BIT, extent);
+        depth = depthFormat(VK_SAMPLE_COUNT_1_BIT, extent_);
         if (depth != VK_FORMAT_UNDEFINED) samples = VK_SAMPLE_COUNT_1_BIT;
     }
-    if (surfaceFormat.format != format_ || samples != samples_ || depth != depthFormat_) {
+    if (!renderPass_ || pipelineFormat_ != format_ || samples != samples_ || depth != depthFormat_) {
         samples_ = samples;
         depthFormat_ = depth;
-        createPipeline(surfaceFormat.format);
-        format_ = surfaceFormat.format;
+        createPipeline(format_);
     }
-    extent_ = extent;
-    createImages();
-    swapchainDirty_ = false;
-    return true;
+}
+
+void Renderer::Impl::rebuildAttachments() {
+    // Entering or leaving relief changes multisampling and depth. The
+    // swapchain images and their views stay; only attachments, framebuffers
+    // and the active pipelines change.
+    check(vkDeviceWaitIdle(device_), "Vulkan attachment retirement");
+    completedSerial_ = serial_;
+    destroyFramebuffers();
+    chooseAttachments();
+    createFramebuffers();
+    attachmentsDirty_ = false;
 }
 
 bool Renderer::Impl::createAttachment(AttachmentImage& attachment, VkFormat format, VkImageUsageFlags usage,
@@ -1174,6 +1264,23 @@ void Renderer::Impl::createImages() {
         return vkGetSwapchainImagesKHR(device_, swapchain_, count, values);
     }, "Vulkan swapchain image query");
     images_.resize(handles.size());
+    for (std::size_t index = 0; index < handles.size(); ++index) {
+        auto& entry = images_[index];
+        entry.image = handles[index];
+        auto view = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        view.image = entry.image;
+        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.format = format_;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        check(vkCreateImageView(device_, &view, nullptr, &entry.view), "Vulkan chart image view creation");
+        const auto semaphore = vkInfo<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
+        // Reacquiring this image also retires the presentation queue's wait on its semaphore.
+        check(vkCreateSemaphore(device_, &semaphore, nullptr, &entry.presentReady),
+              "Vulkan present-ready semaphore creation");
+    }
+}
+
+void Renderer::Impl::createFramebuffers() {
     if (samples_ != VK_SAMPLE_COUNT_1_BIT &&
         !createAttachment(multisampleColor_, format_, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
         destroyAttachment(multisampleColor_);
@@ -1189,15 +1296,7 @@ void Renderer::Impl::createImages() {
         createPipeline(format_);
         std::clog << "Vulkan relief depth attachment unavailable\n";
     }
-    for (std::size_t index = 0; index < handles.size(); ++index) {
-        auto& entry = images_[index];
-        entry.image = handles[index];
-        auto view = vkInfo<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-        view.image = entry.image;
-        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        view.format = format_;
-        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        check(vkCreateImageView(device_, &view, nullptr, &entry.view), "Vulkan chart image view creation");
+    for (auto& entry : images_) {
         const bool multisampled = samples_ != VK_SAMPLE_COUNT_1_BIT;
         const bool hasDepth = depthFormat_ != VK_FORMAT_UNDEFINED;
         const std::array attachments{multisampled ? multisampleColor_.view : entry.view,
@@ -1211,10 +1310,6 @@ void Renderer::Impl::createImages() {
         framebuffer.layers = 1;
         check(vkCreateFramebuffer(device_, &framebuffer, nullptr, &entry.framebuffer),
               "Vulkan framebuffer creation");
-        const auto semaphore = vkInfo<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
-        // Reacquiring this image also retires the presentation queue's wait on its semaphore.
-        check(vkCreateSemaphore(device_, &semaphore, nullptr, &entry.presentReady),
-              "Vulkan present-ready semaphore creation");
     }
 }
 
@@ -1643,6 +1738,9 @@ ResidentTile Renderer::Impl::uploadTile(const Tile& tile) {
     Page* page = pages_.empty() ? nullptr : pages_.back().get();
     if (!page || page->geometry.capacity - page->used < size ||
         (page->used + size) / sizeof(Vertex) > std::numeric_limits<std::uint32_t>::max()) {
+        page = recyclePage(size);
+    }
+    if (!page) {
         auto next = std::make_unique<Page>();
         createBuffer(next->geometry, std::max(pageBytes, size), BufferPurpose::geometry);
         cachedBytes_ += next->geometry.capacity;
@@ -1661,6 +1759,29 @@ ResidentTile Renderer::Impl::uploadTile(const Tile& tile) {
     page->tiles.push_back(&tile);
     resident_.emplace(&tile, geometry);
     return geometry;
+}
+
+Page* Renderer::Impl::recyclePage(VkDeviceSize size) {
+    // At the cache budget, refill the least recently drawn page that the GPU
+    // has finished with, instead of freeing one page and allocating another.
+    if (cachedBytes_ + std::max(pageBytes, size) <= options_.cacheMiB * mebibyte) {
+        return nullptr;
+    }
+    const auto oldest = std::ranges::min_element(pages_, {}, [&](const auto& page) {
+        return page->lastUse <= completedSerial_ && page->geometry.capacity >= size
+            ? page->lastUse : std::numeric_limits<std::uint64_t>::max();
+    });
+    if (oldest == pages_.end() || (*oldest)->lastUse > completedSerial_ || (*oldest)->geometry.capacity < size) {
+        return nullptr;
+    }
+    for (const Tile* tile : (*oldest)->tiles) {
+        resident_.erase(tile);
+    }
+    (*oldest)->tiles.clear();
+    (*oldest)->used = 0;
+    // New tiles append to the last page.
+    std::rotate(oldest, std::next(oldest), pages_.end());
+    return pages_.back().get();
 }
 
 void Renderer::Impl::releaseUnusedPages() {
@@ -1956,7 +2077,7 @@ void Renderer::Impl::printProfile(double idleTime) {
     const auto& p = profile_;
     const double frames = std::max<std::size_t>(1, p.frames);
     std::clog << "Profile: frames=" << p.frames << " avg_draws=" << p.draws / frames
-              << " cpu_ms=" << p.cpu / frames << " wait_ms=" << p.wait / frames
+              << " cpu_ms=" << p.cpu / frames << " cpu_max_ms=" << p.slowest << " wait_ms=" << p.wait / frames
               << " tile_ms=" << p.tiles / frames << " record_ms=" << p.record / frames
               << " present_ms=" << p.present / frames;
     if (p.gpuFrames) std::clog << " gpu_render_ms=" << p.gpu / p.gpuFrames;
@@ -1984,12 +2105,14 @@ bool Renderer::Impl::draw(View view) {
     const bool needRelief = usesRelief(view);
     if (needRelief != reliefEnabled_ && (needRelief || options_.samples == 0)) {
         reliefEnabled_ = needRelief;
-        swapchainDirty_ = true;
+        attachmentsDirty_ = true;
     } else if (swapchainDirty_) {
         reliefEnabled_ = needRelief;
     }
-    if (swapchainDirty_ && !recreateSwapchain(drawableWidth, drawableHeight)) {
-        return false;
+    if (swapchainDirty_) {
+        if (!recreateSwapchain(drawableWidth, drawableHeight)) return false;
+    } else if (attachmentsDirty_) {
+        rebuildAttachments();
     }
     const bool capture = snapshotRequested_;
     if (capture) {
@@ -2082,6 +2205,7 @@ bool Renderer::Impl::draw(View view) {
         profile_.record += millis(submittedAt - geometryAt);
         profile_.present += millis(presentedAt - submittedAt);
         profile_.cpu += millis(presentedAt - start);
+        profile_.slowest = std::max(profile_.slowest, millis(presentedAt - start));
         profile_.geometry = std::max(profile_.geometry, cachedBytes_);
         profile_.staging = std::max(profile_.staging, frames_[0].staging.capacity + frames_[1].staging.capacity);
         profile_.multisample = std::max(profile_.multisample, multisampleColor_.bytes);
